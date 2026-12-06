@@ -1,72 +1,119 @@
+//! Standard input/output (`stdin`/`stdout`) transport for Neovim RPC plugins.
+
 const std = @import("std");
-const Transport = @import("transport.zig").Transport;
+const transport_mod = @import("transport.zig");
 
-/// Transport that uses the current process stdin/stdout handles for communication.
+const Transport = transport_mod.Transport;
+const TransportError = transport_mod.TransportError;
+const TimedFileReader = transport_mod.TimedFileReader;
+const FileWriter = transport_mod.FileWriter;
+
+/// Streaming transport communicating over arbitrary readable/writable `std.Io.File`
+/// handles, defaulting to the process's `stdin` and `stdout`.
 pub const Stdio = struct {
-    stdin_file: std.fs.File,
-    stdout_file: std.fs.File,
-    owns_handles: bool = false,
+    open: bool = true,
+    read_buf: [transport_mod.default_buffer_size]u8 = undefined,
+    write_buf: [transport_mod.default_buffer_size]u8 = undefined,
+    file_reader: TimedFileReader = undefined,
+    file_writer: FileWriter = undefined,
 
-    pub fn init() Stdio {
-        return .{
-            .stdin_file = std.fs.File.stdin(),
-            .stdout_file = std.fs.File.stdout(),
-            .owns_handles = false,
-        };
+    /// Initializes a `Stdio` transport bound to `std.Io.File.stdin()` and `stdout()`.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!*Stdio {
+        return initFiles(allocator, io, std.Io.File.stdin(), std.Io.File.stdout());
     }
 
-    /// Allows tests to inject alternative file handles and control ownership.
-    pub fn initWithFiles(reader: std.fs.File, writer: std.fs.File, owns: bool) Stdio {
-        return .{ .stdin_file = reader, .stdout_file = writer, .owns_handles = owns };
+    /// Initializes a `Stdio` transport bound to caller-supplied `in_file` and `out_file`.
+    pub fn initFiles(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        in_file: std.Io.File,
+        out_file: std.Io.File,
+    ) std.mem.Allocator.Error!*Stdio {
+        const self = try allocator.create(Stdio);
+        self.* = .{};
+        self.file_reader = TimedFileReader.init(in_file, io, &self.read_buf);
+        self.file_writer = FileWriter.init(out_file, io, &self.write_buf);
+        return self;
     }
 
-    pub fn deinit(self: *Stdio) void {
-        if (self.owns_handles) {
-            self.stdin_file.close();
-            self.stdout_file.close();
-        }
-    }
-
+    /// Returns a polymorphic `Transport` view of this `Stdio`.
     pub fn asTransport(self: *Stdio) Transport {
-        return Transport.init(self, &vtable);
-    }
-
-    fn connect(tr: *Transport, _: []const u8) anyerror!void {
-        _ = tr;
-    }
-
-    fn disconnect(tr: *Transport) void {
-        _ = tr;
-    }
-
-    fn read(tr: *Transport, buffer: []u8) Transport.ReadError!usize {
-        const self = tr.downcast(Stdio);
-        return self.stdin_file.read(buffer) catch |err| switch (err) {
-            error.WouldBlock, error.ConnectionTimedOut => Transport.ReadError.Timeout,
-            error.BrokenPipe, error.ConnectionResetByPeer, error.SocketNotConnected, error.NotOpenForReading, error.OperationAborted, error.Canceled, error.ProcessNotFound => Transport.ReadError.ConnectionClosed,
-            else => Transport.ReadError.UnexpectedError,
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
         };
     }
 
-    fn write(tr: *Transport, data: []const u8) Transport.WriteError!void {
-        const self = tr.downcast(Stdio);
-        self.stdout_file.writeAll(data) catch |err| switch (err) {
-            error.BrokenPipe => return Transport.WriteError.BrokenPipe,
-            error.ConnectionResetByPeer, error.NotOpenForWriting, error.OperationAborted, error.ProcessNotFound => return Transport.WriteError.ConnectionClosed,
-            else => return Transport.WriteError.UnexpectedError,
-        };
+    /// Marks the transport closed without closing the process's stdio descriptors.
+    pub fn close(self: *Stdio) void {
+        self.open = false;
     }
 
-    fn isConnected(tr: *const Transport) bool {
-        _ = tr;
-        return true;
+    /// Marks closed and frees this `Stdio`.
+    pub fn deinit(self: *Stdio, allocator: std.mem.Allocator) void {
+        self.close();
+        allocator.destroy(self);
     }
 
-    pub const vtable = Transport.VTable{
-        .connect = connect,
-        .disconnect = disconnect,
-        .read = read,
-        .write = write,
-        .is_connected = isConnected,
+    fn getReader(ptr: *anyopaque) *std.Io.Reader {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        return &self.file_reader.interface;
+    }
+
+    fn getWriter(ptr: *anyopaque) *std.Io.Writer {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        return &self.file_writer.interface;
+    }
+
+    fn setReadTimeout(ptr: *anyopaque, timeout: std.Io.Timeout) void {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        self.file_reader.timeout = timeout;
+    }
+
+    fn lastReadError(ptr: *anyopaque) ?TransportError {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        return self.file_reader.err;
+    }
+
+    fn lastWriteError(ptr: *anyopaque) ?TransportError {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        return self.file_writer.err;
+    }
+
+    fn isOpen(ptr: *const anyopaque) bool {
+        const self: *const Stdio = @ptrCast(@alignCast(ptr));
+        return self.open;
+    }
+
+    fn closeFn(ptr: *anyopaque, _: std.Io) void {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        self.close();
+    }
+
+    fn deinitFn(ptr: *anyopaque, allocator: std.mem.Allocator, _: std.Io) void {
+        const self: *Stdio = @ptrCast(@alignCast(ptr));
+        self.deinit(allocator);
+    }
+
+    const vtable: Transport.VTable = .{
+        .reader = getReader,
+        .writer = getWriter,
+        .set_read_timeout = setReadTimeout,
+        .last_read_error = lastReadError,
+        .last_write_error = lastWriteError,
+        .is_open = isOpen,
+        .close = closeFn,
+        .deinit = deinitFn,
     };
 };
+
+test "Stdio init and close lifecycle" {
+    const allocator = std.testing.allocator;
+    const s = try Stdio.init(allocator, std.testing.io);
+    const tr = s.asTransport();
+    defer tr.deinit(allocator, std.testing.io);
+
+    try std.testing.expect(tr.isOpen());
+    tr.close(std.testing.io);
+    try std.testing.expect(!tr.isOpen());
+}
