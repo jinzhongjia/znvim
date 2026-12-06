@@ -20,7 +20,7 @@ on:
             - ".github/workflows/test.yml"
             - ".github/workflows/format-check.yml"
     schedule:
-        - cron: "0 2 * * *"  # 每天 UTC 02:00，仅在 main 分支运行
+        - cron: "0 2 * * *"
     workflow_dispatch:
     workflow_run:
         workflows: ["Format Check"]
@@ -30,20 +30,17 @@ on:
 jobs:
     test:
         name: "Test on ${{ matrix.os }} (Zig ${{ matrix.version }})"
-        # 只在 Format Check 成功后运行，或者是 schedule/workflow_dispatch 触发
         if: |
             (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
             github.event_name == 'schedule' ||
             github.event_name == 'workflow_dispatch' ||
             github.event_name == 'push' ||
             github.event_name == 'pull_request'
-        # 定时任务只在 main 分支运行
         runs-on: ${{ matrix.os }}
         strategy:
             matrix:
                 os: [ubuntu-latest, macos-latest, windows-latest]
-                # 定时任务只测试 Zig master 版本，其他事件测试两个版本
-                version: ${{ github.event_name == 'schedule' && fromJSON('["master"]') || fromJSON('["0.15.1", "master"]') }}
+                version: ["0.17.1"]
             fail-fast: false
         steps:
             - name: Install Neovim
@@ -63,5 +60,5 @@ jobs:
             - name: Build and test with Zig
               run: zig build test --summary all
 
-            - name: Build examples
-              run: zig build examples
+            - name: Build library and examples
+              run: zig build

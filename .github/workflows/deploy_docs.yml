@@ -25,14 +25,11 @@ on:
     branches:
       - main
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
   contents: write
   pages: write
   id-token: write
 
-# Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
-# However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -40,7 +37,6 @@ concurrency:
 jobs:
   build:
     name: "Build Docs"
-    # 只在 Test 成功后运行，或者是 workflow_dispatch 触发
     if: |
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
       github.event_name == 'workflow_dispatch' ||
@@ -53,6 +49,8 @@ jobs:
           fetch-depth: 0
 
       - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: "0.17.1"
 
       - name: Generate Docs
         run: zig build docs
