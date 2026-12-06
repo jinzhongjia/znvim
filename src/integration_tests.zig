@@ -42,7 +42,7 @@ test "integration: child process RPC, ext handles, buffers, and errors" {
     const sum = try client.call(i64, "nvim_eval", .{"1 + 2"});
     try std.testing.expectEqual(@as(i64, 3), sum);
 
-    var text = try client.callOwned([]const u8, "nvim_eval", .{"join(['zig', 'nvim'], '-')"});
+    const text = try client.callOwned([]const u8, "nvim_eval", .{"join(['zig', 'nvim'], '-')"});
     defer text.deinit();
     try std.testing.expectEqualStrings("zig-nvim", text.value);
 
@@ -70,7 +70,7 @@ test "integration: child process RPC, ext handles, buffers, and errors" {
         mode: []const u8,
         blocking: bool,
     };
-    var mode_res = try client.callOwned(ModeInfo, "nvim_get_mode", .{});
+    const mode_res = try client.callOwned(ModeInfo, "nvim_get_mode", .{});
     defer mode_res.deinit();
     try std.testing.expectEqualStrings("n", mode_res.value.mode);
     try std.testing.expectEqual(false, mode_res.value.blocking);

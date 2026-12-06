@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer client.deinit();
 
-    var owned = try client.callOwned(znvim.msgpack.Payload, "nvim_eval", .{expr});
+    const owned = try client.callOwned(znvim.msgpack.Payload, "nvim_eval", .{expr});
     defer owned.deinit();
 
     try out.print("Expression: {s}\n", .{expr});

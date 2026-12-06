@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     const sum = try client.call(i64, "nvim_eval", .{"10 + 20"});
     try out.print("10 + 20 = {d}\n", .{sum});
 
-    var joined = try client.callOwned([]const u8, "nvim_eval", .{"join(['Zig', 'Neovim'], ' + ')"});
+    const joined = try client.callOwned([]const u8, "nvim_eval", .{"join(['Zig', 'Neovim'], ' + ')"});
     defer joined.deinit();
     try out.print("join(['Zig', 'Neovim'], ' + ') = {s}\n", .{joined.value});
 
@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
         mode: []const u8,
         blocking: bool,
     };
-    var mode_res = try client.callOwned(ModeInfo, "nvim_get_mode", .{});
+    const mode_res = try client.callOwned(ModeInfo, "nvim_get_mode", .{});
     defer mode_res.deinit();
     try out.print("Current mode: {s} (blocking={})\n", .{
         mode_res.value.mode,
@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("Current Buffer ID: {d}\n", .{cur_buf.id});
 
     try client.call(void, "nvim_set_var", .{ "znvim_greeting", "Hello from Zig 0.17!" });
-    var greeting = try client.callOwned([]const u8, "nvim_get_var", .{"znvim_greeting"});
+    const greeting = try client.callOwned([]const u8, "nvim_get_var", .{"znvim_greeting"});
     defer greeting.deinit();
     try out.print("znvim_greeting = {s}\n", .{greeting.value});
 }

@@ -10,13 +10,24 @@ const rpc = struct {
     pub const Response = rpc_msg.Response;
     pub const Notification = rpc_msg.Notification;
     pub const Message = rpc_msg.Message;
+    pub const FrameHeader = rpc_codec.FrameHeader;
+    pub const ResponseHead = rpc_codec.ResponseHead;
     pub const default_limits = rpc_codec.default_limits;
     pub const EncodeRpcError = rpc_codec.EncodeRpcError;
     pub const DecodeRpcError = rpc_codec.DecodeRpcError;
     pub const encodeRequest = rpc_codec.encodeRequest;
+    pub const encodeRequestTyped = rpc_codec.encodeRequestTyped;
     pub const encodeResponse = rpc_codec.encodeResponse;
+    pub const encodeResponseTyped = rpc_codec.encodeResponseTyped;
     pub const encodeNotification = rpc_codec.encodeNotification;
+    pub const encodeNotificationTyped = rpc_codec.encodeNotificationTyped;
     pub const decodeMessage = rpc_codec.decodeMessage;
+    pub const decodeMessageBorrowed = rpc_codec.decodeMessageBorrowed;
+    pub const readFrameHeader = rpc_codec.readFrameHeader;
+    pub const decodeRequestBody = rpc_codec.decodeRequestBody;
+    pub const decodeNotificationBody = rpc_codec.decodeNotificationBody;
+    pub const decodeResponseHead = rpc_codec.decodeResponseHead;
+    pub const innerLimits = rpc_codec.innerLimits;
 };
 const transport_mod = @import("transport/transport.zig");
 const api = @import("api.zig");
@@ -116,7 +127,6 @@ pub const Client = struct {
     mutex: std.Io.Mutex = .init,
     api_arena: std.heap.ArenaAllocator,
     api_info: ?api.ApiInfo = null,
-    scratch_arena: std.heap.ArenaAllocator,
     pending_notifications: std.Deque(rpc.Notification) = .empty,
     pending_requests: std.Deque(rpc.Request) = .empty,
     notification_handler: ?NotificationHandler = null,
@@ -142,7 +152,6 @@ pub const Client = struct {
             .parse_limits = options.parse_limits,
             .max_queue_len = options.max_queue_len,
             .api_arena = .init(allocator),
-            .scratch_arena = .init(allocator),
         };
         errdefer client.deinit();
 
@@ -187,7 +196,6 @@ pub const Client = struct {
         }
 
         self.api_arena.deinit();
-        self.scratch_arena.deinit();
     }
 
     /// Returns whether the client believes the transport is open.
@@ -252,16 +260,18 @@ pub const Client = struct {
     }
 
     fn refreshApiInfoLocked(self: *Client) ClientError!void {
-        const resp = try self.requestLocked(self.allocator, "nvim_get_api_info", &.{}, self.timeout_ms);
-        defer resp.free(self.allocator);
+        var tmp_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer tmp_arena.deinit();
+        const resp = try self.requestLocked(tmp_arena.allocator(), "nvim_get_api_info", &.{}, self.timeout_ms);
 
         _ = self.api_arena.reset(.free_all);
         self.api_info = try api.parseApiInfo(self.api_arena.allocator(), resp);
     }
 
-    /// Sends a typed RPC request and decodes the response as `T`.
-    /// Any dynamic memory inside `T` is allocated with `self.allocator` and may
-    /// be freed with `msgpack.freeDecoded(T, client.allocator, value)`.
+    /// Sends a typed RPC request and streams the response directly into `T`.
+    /// Prefer `callAlloc` with an arena allocator or `callOwned` when `T` contains
+    /// dynamic slices or containers. A mid-frame type mismatch closes the connection
+    /// to avoid stream desynchronization.
     pub fn call(
         self: *Client,
         comptime T: type,
@@ -271,7 +281,9 @@ pub const Client = struct {
         return self.callAlloc(T, self.allocator, method, args);
     }
 
-    /// Sends a typed RPC request and decodes the response into `allocator`.
+    /// Sends a typed RPC request and decodes the response directly into `allocator`.
+    /// For composite types with dynamic allocations, pass an arena allocator (since
+    /// partial allocations before a decode error are not individually freed) or use `callOwned`.
     pub fn callAlloc(
         self: *Client,
         comptime T: type,
@@ -284,7 +296,8 @@ pub const Client = struct {
         return self.callLocked(T, allocator, method, args, self.timeout_ms);
     }
 
-    /// Sends a typed RPC request with an explicit timeout (ms), decoding into `allocator`.
+    /// Sends a typed RPC request with an explicit timeout (ms), decoding directly into `allocator`.
+    /// For composite types with dynamic allocations, pass an arena allocator or use `callOwned`.
     pub fn callWithTimeout(
         self: *Client,
         comptime T: type,
@@ -298,20 +311,33 @@ pub const Client = struct {
         return self.callLocked(T, allocator, method, args, timeout_ms);
     }
 
-    /// Sends a typed RPC request and returns an `Owned(T)` whose `deinit()`
-    /// frees all decoded allocations in one shot.
+    /// Sends a typed RPC request and returns an arena-backed `Owned(T)` (`Parsed(T)`)
+    /// whose `deinit()` frees the decoded value and all nested allocations in one step.
     pub fn callOwned(
         self: *Client,
         comptime T: type,
         method: []const u8,
         args: anytype,
     ) ClientError!msgpack.Owned(T) {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer arena.deinit();
-        const val = try self.callAlloc(T, arena.allocator(), method, args);
-        return .{
-            .arena = arena,
-            .value = val,
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
+
+        const msgid = self.next_msgid.fetchAdd(1, .monotonic);
+        const writer = self.transport.writer();
+        rpc.encodeRequestTyped(writer, msgid, method, args) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+
+        self.setReadTimeoutMsLocked(self.timeout_ms);
+        defer self.transport.setReadTimeout(.none);
+
+        const result_decoder = try self.awaitMatchingResponseHeaderLocked(msgid);
+        return result_decoder.parseAsWithOptions(T, self.allocator, msgpack.rpc_value_options) catch |err| {
+            return self.handleResultDecodeErrorLocked(err);
         };
     }
 
@@ -323,13 +349,24 @@ pub const Client = struct {
         args: anytype,
         timeout_ms: u32,
     ) ClientError!T {
-        defer _ = self.scratch_arena.reset(.retain_capacity);
-        const params = try encodeArgsSlice(self.scratch_arena.allocator(), args);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        const raw_result = try self.requestLocked(self.allocator, method, params, timeout_ms);
-        defer raw_result.free(self.allocator);
+        const msgid = self.next_msgid.fetchAdd(1, .monotonic);
+        const writer = self.transport.writer();
+        rpc.encodeRequestTyped(writer, msgid, method, args) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
 
-        return try msgpack.fromPayload(T, allocator, raw_result);
+        self.setReadTimeoutMsLocked(timeout_ms);
+        defer self.transport.setReadTimeout(.none);
+
+        const result_decoder = try self.awaitMatchingResponseHeaderLocked(msgid);
+        return result_decoder.readAsWithOptions(T, allocator, msgpack.rpc_value_options) catch |err| {
+            return self.handleResultDecodeErrorLocked(err);
+        };
     }
 
     /// Sends an untyped RPC request with raw `Payload` parameters and returns
@@ -374,20 +411,23 @@ pub const Client = struct {
             return self.handleWriteFailureLocked(err);
         };
 
-        return self.awaitResponseLocked(allocator, msgid, timeout_ms);
+        self.setReadTimeoutMsLocked(timeout_ms);
+        defer self.transport.setReadTimeout(.none);
+
+        const result_decoder = try self.awaitMatchingResponseHeaderLocked(msgid);
+        return result_decoder.read(allocator) catch |err| {
+            return self.handleResultDecodeErrorLocked(err);
+        };
     }
 
-    /// Sends a typed RPC notification (fire-and-forget, does not wait for a reply).
+    /// Sends a typed RPC notification directly to the transport without an intermediate `Payload`.
     pub fn notify(self: *Client, method: []const u8, args: anytype) ClientError!void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        defer _ = self.scratch_arena.reset(.retain_capacity);
-        const params = try encodeArgsSlice(self.scratch_arena.allocator(), args);
-
         const writer = self.transport.writer();
-        rpc.encodeNotification(writer, method, params) catch |err| {
+        rpc.encodeNotificationTyped(writer, method, args) catch |err| {
             return self.handleWriteFailureLocked(err);
         };
         writer.flush() catch |err| {
@@ -414,20 +454,30 @@ pub const Client = struct {
     pub fn reply(self: *Client, msgid: u32, result: anytype) ClientError!void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        defer _ = self.scratch_arena.reset(.retain_capacity);
-        const payload = try msgpack.toPayload(self.scratch_arena.allocator(), result);
-        return self.respondLocked(msgid, msgpack.nil(), payload);
+        const writer = self.transport.writer();
+        rpc.encodeResponseTyped(writer, msgid, null, result) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
     }
 
     /// Sends an error response to an incoming Neovim request (`msgid`).
     pub fn replyError(self: *Client, msgid: u32, err_val: anytype) ClientError!void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        defer _ = self.scratch_arena.reset(.retain_capacity);
-        const err_payload = try msgpack.toPayload(self.scratch_arena.allocator(), err_val);
-        return self.respondLocked(msgid, err_payload, msgpack.nil());
+        const writer = self.transport.writer();
+        rpc.encodeResponseTyped(writer, msgid, err_val, null) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
     }
 
     /// Sends a raw RPC response `[1, msgid, err_payload, result_payload]`.
@@ -524,12 +574,7 @@ pub const Client = struct {
         return self.pending_requests.len;
     }
 
-    fn awaitResponseLocked(
-        self: *Client,
-        allocator: std.mem.Allocator,
-        expected_msgid: u32,
-        timeout_ms: u32,
-    ) ClientError!msgpack.Payload {
+    fn setReadTimeoutMsLocked(self: *Client, timeout_ms: u32) void {
         const timeout: std.Io.Timeout = if (timeout_ms == 0)
             .none
         else
@@ -538,54 +583,132 @@ pub const Client = struct {
                 .raw = .fromMilliseconds(timeout_ms),
             }) };
         self.transport.setReadTimeout(timeout);
-        defer self.transport.setReadTimeout(.none);
+    }
+
+    fn awaitMatchingResponseHeaderLocked(
+        self: *Client,
+        expected_msgid: u32,
+    ) ClientError!msgpack.Decoder {
+        const reader = self.transport.reader();
+        const inner_limits = rpc.innerLimits(self.parse_limits);
+        const inner_decoder: msgpack.Decoder = .{
+            .reader = reader,
+            .limits = inner_limits,
+        };
 
         while (true) {
-            const msg = try self.readMessageLocked();
-            switch (msg) {
-                .response => |resp| {
-                    if (resp.msgid < expected_msgid) {
-                        resp.deinit(self.allocator);
+            const header = rpc.readFrameHeader(reader, self.parse_limits) catch |err| {
+                return self.mapReaderErrorLocked(err);
+            };
+            switch (header.msg_type) {
+                .notification => {
+                    const notif = rpc.decodeNotificationBody(
+                        self.allocator,
+                        reader,
+                        inner_limits,
+                        header.array_len,
+                    ) catch |err| {
+                        return self.handleResultDecodeErrorLocked(err);
+                    };
+                    try self.dispatchNotificationLocked(notif);
+                },
+                .request => {
+                    const req = rpc.decodeRequestBody(
+                        self.allocator,
+                        reader,
+                        inner_limits,
+                        header.array_len,
+                    ) catch |err| {
+                        return self.handleResultDecodeErrorLocked(err);
+                    };
+                    try self.dispatchRequestLocked(req);
+                },
+                .response => {
+                    const head = rpc.decodeResponseHead(
+                        self.allocator,
+                        reader,
+                        inner_limits,
+                        header.array_len,
+                    ) catch |err| {
+                        return self.handleResultDecodeErrorLocked(err);
+                    };
+                    if (head.msgid < expected_msgid) {
+                        head.err.free(self.allocator);
+                        try self.discardResultValueLocked(inner_decoder);
                         continue;
                     }
-                    if (resp.msgid > expected_msgid) {
-                        resp.deinit(self.allocator);
+                    if (head.msgid > expected_msgid) {
+                        head.err.free(self.allocator);
+                        try self.discardResultValueLocked(inner_decoder);
                         return error.UnexpectedResponse;
                     }
-                    if (resp.err != .nil) {
-                        self.recordNvimErrorLocked(resp.err);
-                        resp.deinit(self.allocator);
+                    if (head.err != .nil) {
+                        defer head.err.free(self.allocator);
+                        self.recordNvimErrorLocked(head.err);
+                        try self.discardResultValueLocked(inner_decoder);
                         return error.NvimError;
                     }
-                    const result_payload = resp.result;
-                    resp.err.free(self.allocator);
-                    if (allocator.ptr == self.allocator.ptr and allocator.vtable == self.allocator.vtable) {
-                        return result_payload;
-                    }
-                    defer result_payload.free(self.allocator);
-                    return try result_payload.deepClone(allocator);
+                    return inner_decoder;
                 },
-                .notification => |n| try self.dispatchNotificationLocked(n),
-                .request => |r| try self.dispatchRequestLocked(r),
             }
         }
     }
 
-    fn readMessageLocked(self: *Client) ClientError!rpc.Message {
-        const reader = self.transport.reader();
-        return rpc.decodeMessage(self.allocator, reader, self.parse_limits) catch |err| switch (err) {
-            error.EndOfStream => {
+    fn discardResultValueLocked(self: *Client, decoder: msgpack.Decoder) ClientError!void {
+        var tmp_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer tmp_arena.deinit();
+        _ = decoder.read(tmp_arena.allocator()) catch |err| {
+            return self.handleResultDecodeErrorLocked(err);
+        };
+    }
+
+    fn mapReaderErrorLocked(self: *Client, err: rpc.DecodeRpcError) ClientError {
+        return switch (err) {
+            error.EndOfStream => blk: {
                 self.connected = false;
-                return error.ConnectionClosed;
+                break :blk error.ConnectionClosed;
             },
-            error.ReadFailed => {
+            error.ReadFailed => blk: {
                 const terr = self.transport.lastReadError() orelse error.InputOutput;
                 if (terr == error.ConnectionClosed or terr == error.BrokenPipe) {
                     self.connected = false;
                 }
-                return terr;
+                break :blk terr;
             },
-            else => |e| return e,
+            else => |e| e,
+        };
+    }
+
+    fn handleResultDecodeErrorLocked(self: *Client, err: anyerror) ClientError {
+        self.closeLocked();
+        return switch (err) {
+            error.EndOfStream => error.ConnectionClosed,
+            error.ReadFailed => self.transport.lastReadError() orelse error.InputOutput,
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.UnexpectedExtType => error.UnexpectedExtType,
+            error.InvalidExtHandle => error.InvalidExtHandle,
+            error.IntegerOverflow => error.IntegerOverflow,
+            error.InvalidRpcMessage => error.InvalidRpcMessage,
+            error.MaxDepthExceeded => error.MaxDepthExceeded,
+            error.ArrayTooLarge => error.ArrayTooLarge,
+            error.MapTooLarge => error.MapTooLarge,
+            error.StringTooLong => error.StringTooLong,
+            error.BinDataTooLarge,
+            msgpack.MsgPackError.BinDataLengthTooLong,
+            => error.BinDataTooLarge,
+            error.ExtDataTooLarge => error.ExtDataTooLarge,
+            msgpack.MsgPackError.InvalidType,
+            msgpack.MsgPackError.TypeMarkerReading,
+            => error.TypeMismatch,
+            else => error.InvalidMsgPack,
+        };
+    }
+
+    fn readMessageLocked(self: *Client) ClientError!rpc.Message {
+        const reader = self.transport.reader();
+        return rpc.decodeMessage(self.allocator, reader, self.parse_limits) catch |err| {
+            return self.mapReaderErrorLocked(err);
         };
     }
 
@@ -648,6 +771,8 @@ pub const Client = struct {
                 return terr;
             },
             error.MessageTooLarge => return error.MessageTooLarge,
+            error.InvalidExtHandle => return error.InvalidExtHandle,
+            error.IntegerOverflow => return error.IntegerOverflow,
         }
     }
 
@@ -671,25 +796,6 @@ pub const Client = struct {
         }
     }
 };
-
-fn encodeArgsSlice(arena: std.mem.Allocator, args: anytype) msgpack.EncodeError![]const msgpack.Payload {
-    const T = @TypeOf(args);
-    if (T == void) return &.{};
-    if (T == []const msgpack.Payload or T == []msgpack.Payload) return args;
-
-    const info = @typeInfo(T);
-    if (info == .@"struct" and info.@"struct".is_tuple) {
-        const n = info.@"struct".field_names.len;
-        if (n == 0) return &.{};
-        const params = try arena.alloc(msgpack.Payload, n);
-        inline for (info.@"struct".field_names, 0..) |field_name, i| {
-            params[i] = try msgpack.toPayload(arena, @field(args, field_name));
-        }
-        return params;
-    }
-
-    @compileError("RPC args must be a tuple (.{...}), void, or []const msgpack.Payload, found " ++ @typeName(T));
-}
 
 fn createTransport(
     allocator: std.mem.Allocator,
@@ -734,7 +840,7 @@ test "Client call, notify, and request/response over MemoryTransport" {
     const n = try client.call(i64, "nvim_eval", .{"40 + 2"});
     try std.testing.expectEqual(@as(i64, 42), n);
 
-    var owned = try client.callOwned([]const u8, "nvim_eval", .{"'hello'"});
+    const owned = try client.callOwned([]const u8, "nvim_eval", .{"'hello'"});
     defer owned.deinit();
     try std.testing.expectEqualStrings("hello", owned.value);
 
@@ -861,9 +967,7 @@ test "Client handles NvimError, timeout, EOF, stale replies, and queue eviction"
     defer frame_buf.deinit();
 
     // Error response for msgid 0: [0, "invalid expr"]
-    const err_arr = try msgpack.toPayload(allocator, .{ @as(i64, 0), "invalid expr" });
-    defer err_arr.free(allocator);
-    try rpc.encodeResponse(&frame_buf.writer, 0, err_arr, msgpack.nil());
+    try rpc.encodeResponseTyped(&frame_buf.writer, 0, .{ @as(i64, 0), "invalid expr" }, null);
     try mem.appendIncoming(frame_buf.written());
 
     var client = try Client.connect(allocator, std.testing.io, .{
@@ -903,5 +1007,42 @@ test "Client handles NvimError, timeout, EOF, stale replies, and queue eviction"
     // 5) EOF -> ConnectionClosed
     client.setTimeoutMs(0);
     try std.testing.expectError(error.ConnectionClosed, client.call(i64, "nvim_eval", .{"1"}));
+    try std.testing.expect(!client.isConnected());
+}
+
+test "Client direct streaming decode handles structs, Buffer, Bytes, and closes on type mismatch" {
+    const allocator = std.testing.allocator;
+    const mem = try transport_mod.MemoryTransport.create(allocator);
+
+    var frame_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer frame_buf.deinit();
+
+    const Mode = struct {
+        buf: msgpack.Buffer,
+        raw: msgpack.Bytes,
+        label: []const u8 = "default",
+    };
+
+    try rpc.encodeResponseTyped(&frame_buf.writer, 0, null, Mode{
+        .buf = msgpack.Buffer.init(9),
+        .raw = .{ .data = &.{ 1, 2, 3 } },
+    });
+    // Response for msgid 1 returns a string where i64 is expected.
+    try rpc.encodeResponseTyped(&frame_buf.writer, 1, null, "not-an-int");
+    try mem.appendIncoming(frame_buf.written());
+
+    var client = try Client.connect(allocator, std.testing.io, .{
+        .transport = .{ .custom = mem.asTransport() },
+        .skip_api_info = true,
+    });
+    defer client.deinit();
+
+    const owned = try client.callOwned(Mode, "get_mode_ext", .{});
+    defer owned.deinit();
+    try std.testing.expectEqual(@as(i64, 9), owned.value.buf.id);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, owned.value.raw.data);
+    try std.testing.expectEqualStrings("default", owned.value.label);
+
+    try std.testing.expectError(error.TypeMismatch, client.call(i64, "expect_int", .{}));
     try std.testing.expect(!client.isConnected());
 }

@@ -18,6 +18,8 @@ pub const default_limits: msgpack.ParseLimits = .{
 pub const EncodeRpcError = error{
     WriteFailed,
     MessageTooLarge,
+    InvalidExtHandle,
+    IntegerOverflow,
 };
 
 /// Errors returned while decoding an RPC frame from a `*std.Io.Reader`.
@@ -30,8 +32,50 @@ pub const DecodeRpcError = std.mem.Allocator.Error || error{
     ArrayTooLarge,
     MapTooLarge,
     StringTooLong,
+    BinDataTooLarge,
     ExtDataTooLarge,
 };
+
+const no_alloc: std.mem.Allocator = .{
+    .ptr = undefined,
+    .vtable = &.{
+        .alloc = std.mem.Allocator.noAlloc,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = std.mem.Allocator.noFree,
+    },
+};
+
+/// Parsed prefix of an incoming MessagePack-RPC frame array.
+pub const FrameHeader = struct {
+    array_len: usize,
+    msg_type: message.MessageType,
+
+    /// Reads the outer RPC array length and discriminant tag without allocating.
+    pub fn msgpackRead(reader: anytype, _: std.mem.Allocator) !FrameHeader {
+        const array_len = try reader.readArrayHeader();
+        if (array_len < 3) return error.InvalidRpcMessage;
+        const raw_tag = try reader.readAs(u8, no_alloc);
+        const msg_type = std.enums.fromInt(message.MessageType, raw_tag) orelse return error.InvalidRpcMessage;
+        return .{
+            .array_len = array_len,
+            .msg_type = msg_type,
+        };
+    }
+};
+
+/// Parsed `[msgid, err]` prefix of an RPC response frame, leaving `result` unread on the stream.
+pub const ResponseHead = struct {
+    msgid: u32,
+    err: msgpack.Payload,
+};
+
+/// Returns `limits` adjusted for elements inside an outer RPC frame array.
+pub fn innerLimits(limits: msgpack.ParseLimits) msgpack.ParseLimits {
+    var next = limits;
+    next.max_depth = limits.max_depth -| 1;
+    return next;
+}
 
 /// Streams a MessagePack-RPC Request (`[0, msgid, method, params]`) directly into
 /// `writer` with zero intermediate heap allocations. Does not flush `writer`.
@@ -41,14 +85,40 @@ pub fn encodeRequest(
     method: []const u8,
     params: []const msgpack.Payload,
 ) EncodeRpcError!void {
-    var items = [4]msgpack.Payload{
-        .{ .uint = @backingInt(message.MessageType.request) },
-        .{ .uint = msgid },
-        .{ .str = msgpack.Str.init(method) },
-        .{ .arr = @constCast(params) },
-    };
     const encoder: msgpack.Encoder = .{ .writer = writer };
-    encoder.write(.{ .arr = &items }) catch |err| return mapEncodeError(err);
+    encoder.writeValueWithOptions(
+        .{ @backingInt(message.MessageType.request), msgid, method, params },
+        msgpack.rpc_value_options,
+    ) catch |err| return mapEncodeError(err);
+}
+
+/// Streams a typed MessagePack-RPC Request directly from a Zig tuple, `void`, or
+/// raw `[]const Payload` parameter slice onto `writer` without building an intermediate `Payload`.
+pub fn encodeRequestTyped(
+    writer: *std.Io.Writer,
+    msgid: u32,
+    method: []const u8,
+    args: anytype,
+) EncodeRpcError!void {
+    const ArgsT = @TypeOf(args);
+    if (ArgsT == void) {
+        return encodeRequestTyped(writer, msgid, method, .{});
+    }
+    if (ArgsT == []const msgpack.Payload or ArgsT == []msgpack.Payload) {
+        return encodeRequest(writer, msgid, method, args);
+    }
+
+    const info = @typeInfo(ArgsT);
+    if (info == .@"struct" and info.@"struct".is_tuple) {
+        const encoder: msgpack.Encoder = .{ .writer = writer };
+        encoder.writeValueWithOptions(
+            .{ @backingInt(message.MessageType.request), msgid, method, args },
+            msgpack.rpc_value_options,
+        ) catch |err| return mapEncodeError(err);
+        return;
+    }
+
+    @compileError("RPC args must be a tuple (.{...}), void, or []const msgpack.Payload, found " ++ @typeName(ArgsT));
 }
 
 /// Streams a MessagePack-RPC Response (`[1, msgid, err, result]`) directly into
@@ -59,14 +129,26 @@ pub fn encodeResponse(
     err_payload: msgpack.Payload,
     result_payload: msgpack.Payload,
 ) EncodeRpcError!void {
-    var items = [4]msgpack.Payload{
-        .{ .uint = @backingInt(message.MessageType.response) },
-        .{ .uint = msgid },
-        err_payload,
-        result_payload,
-    };
     const encoder: msgpack.Encoder = .{ .writer = writer };
-    encoder.write(.{ .arr = &items }) catch |err| return mapEncodeError(err);
+    encoder.writeValueWithOptions(
+        .{ @backingInt(message.MessageType.response), msgid, err_payload, result_payload },
+        msgpack.rpc_value_options,
+    ) catch |err| return mapEncodeError(err);
+}
+
+/// Streams a typed MessagePack-RPC Response (`[1, msgid, err_val, result_val]`)
+/// directly onto `writer` without building an intermediate `Payload`.
+pub fn encodeResponseTyped(
+    writer: *std.Io.Writer,
+    msgid: u32,
+    err_val: anytype,
+    result_val: anytype,
+) EncodeRpcError!void {
+    const encoder: msgpack.Encoder = .{ .writer = writer };
+    encoder.writeValueWithOptions(
+        .{ @backingInt(message.MessageType.response), msgid, err_val, result_val },
+        msgpack.rpc_value_options,
+    ) catch |err| return mapEncodeError(err);
 }
 
 /// Streams a MessagePack-RPC Notification (`[2, method, params]`) directly into
@@ -76,24 +158,145 @@ pub fn encodeNotification(
     method: []const u8,
     params: []const msgpack.Payload,
 ) EncodeRpcError!void {
-    var items = [3]msgpack.Payload{
-        .{ .uint = @backingInt(message.MessageType.notification) },
-        .{ .str = msgpack.Str.init(method) },
-        .{ .arr = @constCast(params) },
-    };
     const encoder: msgpack.Encoder = .{ .writer = writer };
-    encoder.write(.{ .arr = &items }) catch |err| return mapEncodeError(err);
+    encoder.writeValueWithOptions(
+        .{ @backingInt(message.MessageType.notification), method, params },
+        msgpack.rpc_value_options,
+    ) catch |err| return mapEncodeError(err);
+}
+
+/// Streams a typed MessagePack-RPC Notification directly from a Zig tuple, `void`, or
+/// raw `[]const Payload` parameter slice onto `writer` without building an intermediate `Payload`.
+pub fn encodeNotificationTyped(
+    writer: *std.Io.Writer,
+    method: []const u8,
+    args: anytype,
+) EncodeRpcError!void {
+    const ArgsT = @TypeOf(args);
+    if (ArgsT == void) {
+        return encodeNotificationTyped(writer, method, .{});
+    }
+    if (ArgsT == []const msgpack.Payload or ArgsT == []msgpack.Payload) {
+        return encodeNotification(writer, method, args);
+    }
+
+    const info = @typeInfo(ArgsT);
+    if (info == .@"struct" and info.@"struct".is_tuple) {
+        const encoder: msgpack.Encoder = .{ .writer = writer };
+        encoder.writeValueWithOptions(
+            .{ @backingInt(message.MessageType.notification), method, args },
+            msgpack.rpc_value_options,
+        ) catch |err| return mapEncodeError(err);
+        return;
+    }
+
+    @compileError("RPC args must be a tuple (.{...}), void, or []const msgpack.Payload, found " ++ @typeName(ArgsT));
 }
 
 fn mapEncodeError(err: anyerror) EncodeRpcError {
     return switch (err) {
         error.WriteFailed => error.WriteFailed,
+        error.InvalidExtHandle => error.InvalidExtHandle,
+        error.IntegerOverflow => error.IntegerOverflow,
         else => error.MessageTooLarge,
     };
 }
 
+/// Reads the outer RPC array length and message type tag from `reader`.
+pub fn readFrameHeader(
+    reader: *std.Io.Reader,
+    limits: msgpack.ParseLimits,
+) DecodeRpcError!FrameHeader {
+    if (limits.max_depth == 0) return error.MaxDepthExceeded;
+    const decoder: msgpack.Decoder = .{
+        .reader = reader,
+        .limits = limits,
+    };
+    return decoder.readAs(FrameHeader, no_alloc) catch |err| return mapHeaderError(err);
+}
+
+/// Completes decoding a request body (`msgid, method, params`) after `readFrameHeader`.
+pub fn decodeRequestBody(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    inner_limits: msgpack.ParseLimits,
+    array_len: usize,
+) DecodeRpcError!message.Request {
+    if (array_len != 4) return error.InvalidRpcMessage;
+    const decoder: msgpack.Decoder = .{
+        .reader = reader,
+        .limits = inner_limits,
+    };
+
+    const raw_msgid = decoder.readUint() catch |err| return mapHeaderError(err);
+    const msgid = std.math.cast(u32, raw_msgid) orelse return error.InvalidRpcMessage;
+
+    const method = decoder.readAs(msgpack.Str, allocator) catch |err| return mapHeaderError(err);
+    errdefer allocator.free(method.value());
+
+    const params_payload = decoder.read(allocator) catch |err| return mapDecodeError(err);
+    errdefer params_payload.free(allocator);
+    if (params_payload != .arr) return error.InvalidRpcMessage;
+
+    return .{
+        .msgid = msgid,
+        .method = method.value(),
+        .params = params_payload.arr,
+    };
+}
+
+/// Completes decoding a notification body (`method, params`) after `readFrameHeader`.
+pub fn decodeNotificationBody(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    inner_limits: msgpack.ParseLimits,
+    array_len: usize,
+) DecodeRpcError!message.Notification {
+    if (array_len != 3) return error.InvalidRpcMessage;
+    const decoder: msgpack.Decoder = .{
+        .reader = reader,
+        .limits = inner_limits,
+    };
+
+    const method = decoder.readAs(msgpack.Str, allocator) catch |err| return mapHeaderError(err);
+    errdefer allocator.free(method.value());
+
+    const params_payload = decoder.read(allocator) catch |err| return mapDecodeError(err);
+    errdefer params_payload.free(allocator);
+    if (params_payload != .arr) return error.InvalidRpcMessage;
+
+    return .{
+        .method = method.value(),
+        .params = params_payload.arr,
+    };
+}
+
+/// Reads `[msgid, err]` from an incoming response frame, leaving element 3 (`result`)
+/// ready to decode directly from `reader`.
+pub fn decodeResponseHead(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    inner_limits: msgpack.ParseLimits,
+    array_len: usize,
+) DecodeRpcError!ResponseHead {
+    if (array_len != 4) return error.InvalidRpcMessage;
+    const decoder: msgpack.Decoder = .{
+        .reader = reader,
+        .limits = inner_limits,
+    };
+
+    const raw_msgid = decoder.readUint() catch |err| return mapHeaderError(err);
+    const msgid = std.math.cast(u32, raw_msgid) orelse return error.InvalidRpcMessage;
+    const err_payload = decoder.read(allocator) catch |err| return mapDecodeError(err);
+
+    return .{
+        .msgid = msgid,
+        .err = err_payload,
+    };
+}
+
 /// Decodes a single MessagePack-RPC frame from `reader`, validating structure
-/// and transferring ownership of decoded fields to the returned `Message`.
+/// and transferring ownership of decoded fields via `Payload.take` and `freeShallow`.
 pub fn decodeMessage(
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -103,20 +306,27 @@ pub fn decodeMessage(
         .reader = reader,
         .limits = limits,
     };
-    const raw_val = decoder.read(allocator) catch |err| switch (err) {
-        error.EndOfStream => return error.EndOfStream,
-        error.ReadFailed => return error.ReadFailed,
-        error.OutOfMemory => return error.OutOfMemory,
-        msgpack.MsgPackError.MaxDepthExceeded => return error.MaxDepthExceeded,
-        msgpack.MsgPackError.ArrayTooLarge => return error.ArrayTooLarge,
-        msgpack.MsgPackError.MapTooLarge => return error.MapTooLarge,
-        msgpack.MsgPackError.StringTooLong => return error.StringTooLong,
-        msgpack.MsgPackError.ExtDataTooLarge => return error.ExtDataTooLarge,
-        else => return error.InvalidMsgPack,
-    };
+    var raw_val = decoder.read(allocator) catch |err| return mapDecodeError(err);
     errdefer raw_val.free(allocator);
+    return extractMessage(allocator, &raw_val);
+}
 
-    const arr = switch (raw_val) {
+/// Decodes a single MessagePack-RPC frame from an in-memory `SliceDecoder` with zero-copy
+/// `str`, `bin`, and `ext` slices. Release with `msg.deinitBorrowed(allocator)`.
+pub fn decodeMessageBorrowed(
+    allocator: std.mem.Allocator,
+    decoder: *msgpack.SliceDecoder,
+) DecodeRpcError!message.Message {
+    var raw_val = decoder.read(allocator) catch |err| return mapDecodeError(err);
+    errdefer raw_val.freeBorrowed(allocator);
+    return extractMessage(allocator, &raw_val);
+}
+
+fn extractMessage(
+    allocator: std.mem.Allocator,
+    raw_val: *msgpack.Payload,
+) DecodeRpcError!message.Message {
+    const arr = switch (raw_val.*) {
         .arr => |a| a,
         else => return error.InvalidRpcMessage,
     };
@@ -129,53 +339,65 @@ pub fn decodeMessage(
         .request => {
             if (arr.len != 4) return error.InvalidRpcMessage;
             const msgid = msgpack.expectInt(u32, arr[1]) catch return error.InvalidRpcMessage;
-            const method = switch (arr[2]) {
-                .str => |s| s.value(),
-                else => return error.InvalidRpcMessage,
-            };
-            const params = switch (arr[3]) {
-                .arr => |p| p,
-                else => return error.InvalidRpcMessage,
-            };
-            // `arr[0]` and `arr[1]` are primitives; `method` and `params` move to Request.
-            allocator.free(arr);
+            if (arr[2] != .str or arr[3] != .arr) return error.InvalidRpcMessage;
+            const method_p = raw_val.take(2) catch unreachable;
+            const params_p = raw_val.take(3) catch unreachable;
+            raw_val.freeShallow(allocator);
             return .{ .request = .{
                 .msgid = msgid,
-                .method = method,
-                .params = params,
+                .method = method_p.str.value(),
+                .params = params_p.arr,
             } };
         },
         .response => {
             if (arr.len != 4) return error.InvalidRpcMessage;
             const msgid = msgpack.expectInt(u32, arr[1]) catch return error.InvalidRpcMessage;
-            const err_payload = arr[2];
-            const result_payload = arr[3];
-            // `arr[0]` and `arr[1]` are primitives; `err` and `result` move to Response.
-            allocator.free(arr);
+            const err_p = raw_val.take(2) catch unreachable;
+            const result_p = raw_val.take(3) catch unreachable;
+            raw_val.freeShallow(allocator);
             return .{ .response = .{
                 .msgid = msgid,
-                .err = err_payload,
-                .result = result_payload,
+                .err = err_p,
+                .result = result_p,
             } };
         },
         .notification => {
             if (arr.len != 3) return error.InvalidRpcMessage;
-            const method = switch (arr[1]) {
-                .str => |s| s.value(),
-                else => return error.InvalidRpcMessage,
-            };
-            const params = switch (arr[2]) {
-                .arr => |p| p,
-                else => return error.InvalidRpcMessage,
-            };
-            // `arr[0]` is a primitive; `method` and `params` move to Notification.
-            allocator.free(arr);
+            if (arr[1] != .str or arr[2] != .arr) return error.InvalidRpcMessage;
+            const method_p = raw_val.take(1) catch unreachable;
+            const params_p = raw_val.take(2) catch unreachable;
+            raw_val.freeShallow(allocator);
             return .{ .notification = .{
-                .method = method,
-                .params = params,
+                .method = method_p.str.value(),
+                .params = params_p.arr,
             } };
         },
     }
+}
+
+fn mapDecodeError(err: anyerror) DecodeRpcError {
+    return switch (err) {
+        error.EndOfStream => error.EndOfStream,
+        error.ReadFailed => error.ReadFailed,
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidRpcMessage => error.InvalidRpcMessage,
+        msgpack.MsgPackError.MaxDepthExceeded => error.MaxDepthExceeded,
+        msgpack.MsgPackError.ArrayTooLarge => error.ArrayTooLarge,
+        msgpack.MsgPackError.MapTooLarge => error.MapTooLarge,
+        msgpack.MsgPackError.StringTooLong => error.StringTooLong,
+        msgpack.MsgPackError.BinDataLengthTooLong => error.BinDataTooLarge,
+        msgpack.MsgPackError.ExtDataTooLarge => error.ExtDataTooLarge,
+        else => error.InvalidMsgPack,
+    };
+}
+
+fn mapHeaderError(err: anyerror) DecodeRpcError {
+    return switch (err) {
+        msgpack.MsgPackError.TypeMarkerReading,
+        msgpack.MsgPackError.InvalidType,
+        => error.InvalidRpcMessage,
+        else => mapDecodeError(err),
+    };
 }
 
 test "encode and decode request, response, notification, and ext values" {
@@ -183,22 +405,12 @@ test "encode and decode request, response, notification, and ext values" {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
 
-    const buf_param = try msgpack.toPayload(allocator, msgpack.Buffer.init(7));
-    defer buf_param.free(allocator);
-    const str_param = try msgpack.string(allocator, "line1");
-    defer str_param.free(allocator);
+    try encodeRequestTyped(&out.writer, 42, "nvim_buf_set_lines", .{ msgpack.Buffer.init(7), "line1" });
+    try encodeResponseTyped(&out.writer, 42, null, msgpack.Window.init(1001));
+    try encodeResponseTyped(&out.writer, 43, "boom", null);
+    try encodeNotificationTyped(&out.writer, "redraw", .{"line1"});
 
-    try encodeRequest(&out.writer, 42, "nvim_buf_set_lines", &.{ buf_param, str_param });
-
-    const err_res = try msgpack.string(allocator, "boom");
-    defer err_res.free(allocator);
-    const win_res = try msgpack.toPayload(allocator, msgpack.Window.init(1001));
-    defer win_res.free(allocator);
-
-    try encodeResponse(&out.writer, 42, msgpack.nil(), win_res);
-    try encodeResponse(&out.writer, 43, err_res, msgpack.nil());
-    try encodeNotification(&out.writer, "redraw", &.{str_param});
-
+    // Owned streaming decode via Payload.take / freeShallow
     var reader: std.Io.Reader = .fixed(out.written());
 
     const msg1 = try decodeMessage(allocator, &reader, default_limits);
@@ -230,6 +442,40 @@ test "encode and decode request, response, notification, and ext values" {
     try std.testing.expectEqualStrings("line1", try msgpack.expectString(msg4.notification.params[0]));
 
     try std.testing.expectError(error.EndOfStream, decodeMessage(allocator, &reader, default_limits));
+
+    // Borrowed zero-copy decode via SliceDecoder + deinitBorrowed
+    var slice_dec = msgpack.SliceDecoder{ .input = out.written(), .limits = default_limits };
+    const b1 = try decodeMessageBorrowed(allocator, &slice_dec);
+    defer b1.deinitBorrowed(allocator);
+    const wire_base = @intFromPtr(out.written().ptr);
+    const wire_end = wire_base + out.written().len;
+    try std.testing.expect(@intFromPtr(b1.request.method.ptr) >= wire_base and @intFromPtr(b1.request.method.ptr) < wire_end);
+    try std.testing.expectEqualStrings("nvim_buf_set_lines", b1.request.method);
+}
+
+test "streaming split-frame header and direct typed response decoding" {
+    const allocator = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const Mode = struct { mode: []const u8, blocking: bool };
+    try encodeResponseTyped(&out.writer, 7, null, Mode{ .mode = "n", .blocking = false });
+
+    var reader: std.Io.Reader = .fixed(out.written());
+    const header = try readFrameHeader(&reader, default_limits);
+    try std.testing.expectEqual(message.MessageType.response, header.msg_type);
+    const inner = innerLimits(default_limits);
+
+    const head = try decodeResponseHead(allocator, &reader, inner, header.array_len);
+    defer head.err.free(allocator);
+    try std.testing.expectEqual(@as(u32, 7), head.msgid);
+    try std.testing.expect(head.err == .nil);
+
+    const result_dec: msgpack.Decoder = .{ .reader = &reader, .limits = inner };
+    const parsed = try result_dec.parseAsWithOptions(Mode, allocator, msgpack.rpc_value_options);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("n", parsed.value.mode);
+    try std.testing.expectEqual(false, parsed.value.blocking);
 }
 
 test "truncated and malformed RPC frames fail cleanly without leaking" {
@@ -244,11 +490,15 @@ test "truncated and malformed RPC frames fail cleanly without leaking" {
     const non_arr = [_]u8{0x05};
     var r_non_arr: std.Io.Reader = .fixed(&non_arr);
     try std.testing.expectError(error.InvalidRpcMessage, decodeMessage(allocator, &r_non_arr, default_limits));
+    var r_non_arr_hdr: std.Io.Reader = .fixed(&non_arr);
+    try std.testing.expectError(error.InvalidRpcMessage, readFrameHeader(&r_non_arr_hdr, default_limits));
 
     // Invalid message type tag (9) with heap-allocated string in frame
     const bad_tag = [_]u8{ 0x93, 0x09, 0xa3, 'f', 'o', 'o', 0x90 };
     var r_bad_tag: std.Io.Reader = .fixed(&bad_tag);
     try std.testing.expectError(error.InvalidRpcMessage, decodeMessage(allocator, &r_bad_tag, default_limits));
+    var r_bad_tag_hdr: std.Io.Reader = .fixed(&bad_tag);
+    try std.testing.expectError(error.InvalidRpcMessage, readFrameHeader(&r_bad_tag_hdr, default_limits));
 
     // Request with wrong array length (3) and allocated method string
     const bad_req_len = [_]u8{ 0x93, 0x00, 0x01, 0xa3, 'f', 'o', 'o' };

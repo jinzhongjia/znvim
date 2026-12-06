@@ -1,9 +1,9 @@
-//! Thin Zig 0.17 facade over `zig-msgpack` providing:
-//! - Re-exports of `zig-msgpack`'s `std.Io` streaming `Encoder`/`Decoder`, `Payload`, and `ParseLimits`
-//! - Neovim extension handle types (`Buffer`, `Window`, `Tabpage`)
+//! Thin Zig 0.17 facade over `zig-msgpack` (`0.0.20+`) providing:
+//! - Re-exports of `zig-msgpack`'s streaming `Encoder`/`Decoder`, `SliceDecoder`,
+//!   `Payload`, `Parsed`, `ValueOptions`, `ParseLimits`, and scalar/ext helpers
+//! - Neovim extension handle types (`Buffer`, `Window`, `Tabpage`) with `msgpackWrite`/`msgpackRead`
 //! - Explicit `Bytes` wrapper for MessagePack `bin` encoding/decoding
-//! - Comptime Zig <-> `Payload` marshaling (`toPayload`, `fromPayload`, `freeDecoded`, `Owned`)
-//! - Ergonomic constructors and typed accessors
+//! - Ergonomic constructors and typed accessors built on `Payload.getInt`/`getUint`
 
 const std = @import("std");
 
@@ -21,28 +21,52 @@ pub const ParseLimits = raw.ParseLimits;
 pub const MsgPackError = raw.MsgPackError;
 pub const Encoder = raw.Encoder;
 pub const Decoder = raw.Decoder;
+pub const SliceDecoder = raw.SliceDecoder;
+pub const ValueOptions = raw.ValueOptions;
+pub const Parsed = raw.Parsed;
+pub const Owned = Parsed;
+pub const decodeBorrowed = raw.decodeBorrowed;
+pub const MAX_SCALAR_LEN = raw.MAX_SCALAR_LEN;
+pub const extFromInt = raw.extFromInt;
+pub const extFromUint = raw.extFromUint;
+pub const extFromBool = raw.extFromBool;
+pub const extFromFloat = raw.extFromFloat;
 
-/// Errors returned while converting Zig values into MessagePack payloads.
+/// Value encoding/decoding options used for Neovim RPC: structs are encoded
+/// as MessagePack maps and enums as string tag names.
+pub const rpc_value_options: ValueOptions = .{
+    .struct_as_map = true,
+    .enum_as_string = true,
+};
+
+/// Errors returned while converting Neovim extension handles into `Payload`s.
 pub const EncodeError = std.mem.Allocator.Error || error{
     InvalidExtHandle,
     IntegerOverflow,
 };
 
-/// Errors returned while decoding Zig values from MessagePack payloads.
-pub const DecodeError = std.mem.Allocator.Error || error{
+/// Errors returned while decoding values from `Payload`s or ext bodies.
+pub const DecodeError = error{
     TypeMismatch,
     IntegerOverflow,
     InvalidExtHandle,
     UnexpectedExtType,
-    MissingField,
-    LengthMismatch,
-    InvalidEnumValue,
 };
 
 /// Wrapper indicating that a byte slice should be encoded as MessagePack `bin`
 /// rather than `str` (since plain `[]const u8` defaults to `str` for Neovim RPC).
 pub const Bytes = struct {
     data: []const u8,
+
+    /// Encodes this wrapper explicitly as MessagePack `bin`.
+    pub fn msgpackWrite(self: Bytes, encoder: anytype) !void {
+        try encoder.writeBinaryValue(self.data);
+    }
+
+    /// Decodes a MessagePack `bin` (or `str`) value into an owned byte slice.
+    pub fn msgpackRead(reader: anytype, allocator: std.mem.Allocator) !Bytes {
+        return .{ .data = try reader.readAs([]const u8, allocator) };
+    }
 };
 
 /// Neovim MessagePack extension type tags.
@@ -74,6 +98,16 @@ pub const Buffer = struct {
         const ext = try expectExt(payload);
         return .{ .id = try decodeExtHandle(ext, ext_type) };
     }
+
+    /// Streams this `Buffer` handle directly to a typed encoder.
+    pub fn msgpackWrite(self: Buffer, encoder: anytype) !void {
+        try writeExtHandle(encoder, ext_type, self.id);
+    }
+
+    /// Decodes a `Buffer` handle directly from a typed reader.
+    pub fn msgpackRead(reader: anytype, allocator: std.mem.Allocator) !Buffer {
+        return .{ .id = try readExtHandle(reader, allocator, ext_type) };
+    }
 };
 
 /// Strongly-typed Neovim window handle (MessagePack ext type 1).
@@ -96,6 +130,16 @@ pub const Window = struct {
     pub fn fromPayload(payload: Payload) DecodeError!Window {
         const ext = try expectExt(payload);
         return .{ .id = try decodeExtHandle(ext, ext_type) };
+    }
+
+    /// Streams this `Window` handle directly to a typed encoder.
+    pub fn msgpackWrite(self: Window, encoder: anytype) !void {
+        try writeExtHandle(encoder, ext_type, self.id);
+    }
+
+    /// Decodes a `Window` handle directly from a typed reader.
+    pub fn msgpackRead(reader: anytype, allocator: std.mem.Allocator) !Window {
+        return .{ .id = try readExtHandle(reader, allocator, ext_type) };
     }
 };
 
@@ -120,61 +164,43 @@ pub const Tabpage = struct {
         const ext = try expectExt(payload);
         return .{ .id = try decodeExtHandle(ext, ext_type) };
     }
+
+    /// Streams this `Tabpage` handle directly to a typed encoder.
+    pub fn msgpackWrite(self: Tabpage, encoder: anytype) !void {
+        try writeExtHandle(encoder, ext_type, self.id);
+    }
+
+    /// Decodes a `Tabpage` handle directly from a typed reader.
+    pub fn msgpackRead(reader: anytype, allocator: std.mem.Allocator) !Tabpage {
+        return .{ .id = try readExtHandle(reader, allocator, ext_type) };
+    }
 };
+
+fn writeExtHandle(encoder: anytype, ext_type: i8, id: i64) !void {
+    var buf: [MAX_SCALAR_LEN]u8 = undefined;
+    const ext = extFromInt(ext_type, id, &buf) catch return error.InvalidExtHandle;
+    try encoder.writeExtensionValue(ext.type, ext.data);
+}
+
+fn readExtHandle(reader: anytype, allocator: std.mem.Allocator, expected_type: i8) !i64 {
+    const ext = try reader.readExtension(allocator);
+    defer allocator.free(ext.data);
+    return decodeExtHandle(ext, expected_type);
+}
 
 /// Encodes a Neovim extension handle (`Buffer`, `Window`, or `Tabpage`) whose ext
 /// data body is the MessagePack-encoded integer ID.
 pub fn encodeExtHandle(allocator: std.mem.Allocator, ext_type: i8, id: i64) EncodeError!Payload {
-    var buf: [16]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
-    const encoder: Encoder = .{ .writer = &writer };
-    const id_payload: Payload = if (id >= 0)
-        .{ .uint = @intCast(id) }
-    else
-        .{ .int = id };
-    encoder.write(id_payload) catch return error.InvalidExtHandle;
-    return Payload.extToPayload(ext_type, writer.buffered(), allocator);
+    var buf: [MAX_SCALAR_LEN]u8 = undefined;
+    const ext = extFromInt(ext_type, id, &buf) catch return error.InvalidExtHandle;
+    return Payload.extToPayload(ext.type, ext.data, allocator);
 }
 
 /// Decodes a Neovim extension handle ID from `ext`, verifying `ext.type == expected_type`.
 pub fn decodeExtHandle(ext: Ext, expected_type: i8) DecodeError!i64 {
     if (ext.type != expected_type) return error.UnexpectedExtType;
     if (ext.data.len == 0) return error.InvalidExtHandle;
-
-    var reader: std.Io.Reader = .fixed(ext.data);
-    var fba = std.heap.FixedBufferAllocator.init(&.{});
-    const decoder: Decoder = .{
-        .reader = &reader,
-        .limits = .{
-            .max_depth = 1,
-            .max_array_length = 0,
-            .max_map_size = 0,
-            .max_string_length = 0,
-            .max_bin_length = 0,
-            .max_ext_length = 0,
-        },
-    };
-    const decoded = decoder.read(fba.allocator()) catch return error.InvalidExtHandle;
-    if (reader.bufferedLen() != 0) return error.InvalidExtHandle;
-    return switch (decoded) {
-        .int => |v| v,
-        .uint => |v| std.math.cast(i64, v) orelse error.IntegerOverflow,
-        else => error.InvalidExtHandle,
-    };
-}
-
-/// Bundles a decoded Zig value together with the `ArenaAllocator` that owns any
-/// dynamic slices/buffers inside it.
-pub fn Owned(comptime T: type) type {
-    return struct {
-        arena: std.heap.ArenaAllocator,
-        value: T,
-
-        /// Frees all memory owned by this result.
-        pub fn deinit(self: *@This()) void {
-            self.arena.deinit();
-        }
-    };
+    return ext.decodeInt() catch error.InvalidExtHandle;
 }
 
 /// Returns a `nil` payload.
@@ -224,46 +250,51 @@ pub fn free(payload: Payload, allocator: std.mem.Allocator) void {
 
 /// Extracts a boolean or returns `error.TypeMismatch`.
 pub fn expectBool(value: Payload) DecodeError!bool {
-    return switch (value) {
-        .bool => |b| b,
-        else => error.TypeMismatch,
-    };
+    return value.asBool() catch error.TypeMismatch;
 }
 
-/// Extracts an integer of type `T` from either `.int` or `.uint`, checking range.
+/// Extracts an integer of type `T` from `.int` or `.uint`, checking range.
 pub fn expectInt(comptime T: type, value: Payload) DecodeError!T {
-    if (@typeInfo(T) != .int) @compileError("expectInt requires an integer type");
-    return switch (value) {
-        .int => |v| std.math.cast(T, v) orelse error.IntegerOverflow,
-        .uint => |v| std.math.cast(T, v) orelse error.IntegerOverflow,
-        else => error.TypeMismatch,
+    const int_info = switch (@typeInfo(T)) {
+        .int => |info| info,
+        else => @compileError("expectInt requires an integer type"),
     };
+    if (!value.isInteger()) return error.TypeMismatch;
+
+    if (int_info.signedness == .unsigned) {
+        const u = value.getUint() catch return error.IntegerOverflow;
+        return std.math.cast(T, u) orelse error.IntegerOverflow;
+    }
+
+    if (int_info.bits <= 64) {
+        const i = value.getInt() catch return error.IntegerOverflow;
+        return std.math.cast(T, i) orelse error.IntegerOverflow;
+    }
+
+    if (value.getInt()) |i| {
+        return std.math.cast(T, i) orelse error.IntegerOverflow;
+    } else |_| {
+        const u = value.getUint() catch return error.IntegerOverflow;
+        return std.math.cast(T, u) orelse error.IntegerOverflow;
+    }
 }
 
 /// Extracts a floating-point number from `.float`, `.int`, or `.uint`.
 pub fn expectFloat(value: Payload) DecodeError!f64 {
-    return switch (value) {
-        .float => |v| v,
-        .int => |v| @floatFromInt(v),
-        .uint => |v| @floatFromInt(v),
-        else => error.TypeMismatch,
-    };
+    if (value.asFloat()) |f| return f else |_| {}
+    if (value.getInt()) |i| return @floatFromInt(i) else |_| {}
+    if (value.getUint()) |u| return @floatFromInt(u) else |_| {}
+    return error.TypeMismatch;
 }
 
 /// Extracts a borrowed string slice (valid while `value` lives).
 pub fn expectString(value: Payload) DecodeError![]const u8 {
-    return switch (value) {
-        .str => |s| s.value(),
-        else => error.TypeMismatch,
-    };
+    return value.asStr() catch error.TypeMismatch;
 }
 
 /// Extracts a borrowed binary slice (valid while `value` lives).
 pub fn expectBinary(value: Payload) DecodeError![]const u8 {
-    return switch (value) {
-        .bin => |b| b.value(),
-        else => error.TypeMismatch,
-    };
+    return value.asBin() catch error.TypeMismatch;
 }
 
 /// Extracts a borrowed slice of array elements (valid while `value` lives).
@@ -307,20 +338,17 @@ pub fn expectTabpage(value: Payload) DecodeError!Tabpage {
 
 /// Returns a `bool` or `null` if `value` is not a boolean.
 pub fn asBool(value: Payload) ?bool {
-    return switch (value) {
-        .bool => |b| b,
-        else => null,
-    };
+    return value.asBool() catch null;
 }
 
 /// Returns an `i64` if `value` fits in `i64`, otherwise `null`.
 pub fn asI64(value: Payload) ?i64 {
-    return expectInt(i64, value) catch null;
+    return value.getInt() catch null;
 }
 
 /// Returns a `u64` if `value` fits in `u64`, otherwise `null`.
 pub fn asU64(value: Payload) ?u64 {
-    return expectInt(u64, value) catch null;
+    return value.getUint() catch null;
 }
 
 /// Returns an `f64` if `value` is numeric, otherwise `null`.
@@ -330,18 +358,12 @@ pub fn asFloat(value: Payload) ?f64 {
 
 /// Returns a borrowed string slice or `null`.
 pub fn asString(value: Payload) ?[]const u8 {
-    return switch (value) {
-        .str => |s| s.value(),
-        else => null,
-    };
+    return value.asStr() catch null;
 }
 
 /// Returns a borrowed binary slice or `null`.
 pub fn asBinary(value: Payload) ?[]const u8 {
-    return switch (value) {
-        .bin => |b| b.value(),
-        else => null,
-    };
+    return value.asBin() catch null;
 }
 
 /// Returns the underlying slice of array elements or `null`.
@@ -383,505 +405,105 @@ pub fn asTabpage(value: Payload) ?Tabpage {
     return Tabpage.fromPayload(value) catch null;
 }
 
-/// Converts a Zig value at compile time into an owned `Payload`.
-///
-/// Encoding rules:
-/// - `void` / `null` -> `.nil`
-/// - `bool` -> `.bool`
-/// - Signed/unsigned integers & `comptime_int` -> `.int` (if `< 0`) or `.uint` (if `>= 0`)
-/// - Floats & `comptime_float` -> `.float`
-/// - `Buffer`, `Window`, `Tabpage` -> Neovim `.ext` (type 0, 1, 2)
-/// - `Bytes`, `Bin` -> `.bin`
-/// - `[]const u8`, `[]u8`, `[:0]const u8`, `[N]u8`, `*const [N:0]u8`, `Str` -> `.str`
-/// - `Ext`, `Timestamp`, `Payload` -> preserved/cloned directly
-/// - Optional -> inner value or `.nil`
-/// - Enum / enum literal -> `.str` of `@tagName(value)`
-/// - Non-`u8` slices and arrays -> `.arr`
-/// - Tuple structs -> `.arr`
-/// - Non-tuple structs -> `.map` (optional fields set to `null` are omitted)
-pub fn toPayload(allocator: std.mem.Allocator, value: anytype) EncodeError!Payload {
-    const T = @TypeOf(value);
-
-    if (T == Payload) return value.deepClone(allocator);
-    if (T == Buffer or T == Window or T == Tabpage) return value.toPayload(allocator);
-    if (T == Bytes) return Payload.binToPayload(value.data, allocator);
-    if (T == Bin) return Payload.binToPayload(value.value(), allocator);
-    if (T == Str) return Payload.strToPayload(value.value(), allocator);
-    if (T == Ext) return Payload.extToPayload(value.type, value.data, allocator);
-    if (T == Timestamp) return .{ .timestamp = value };
-
-    switch (@typeInfo(T)) {
-        .void, .null => return nil(),
-        .bool => return boolean(value),
-        .comptime_int, .int => {
-            if (value < 0) {
-                const v = std.math.cast(i64, value) orelse return error.IntegerOverflow;
-                return .{ .int = v };
-            } else {
-                const v = std.math.cast(u64, value) orelse return error.IntegerOverflow;
-                return .{ .uint = v };
-            }
-        },
-        .comptime_float, .float => return .{ .float = @floatCast(value) },
-        .optional => {
-            if (value) |inner| {
-                return toPayload(allocator, inner);
-            }
-            return nil();
-        },
-        .@"enum", .enum_literal => return string(allocator, @tagName(value)),
-        .pointer => |ptr| switch (ptr.size) {
-            .slice => {
-                if (ptr.child == u8) {
-                    return string(allocator, value);
-                }
-                const arr = try Payload.arrPayload(value.len, allocator);
-                errdefer arr.free(allocator);
-                for (value, 0..) |elem, i| {
-                    arr.arr[i] = try toPayload(allocator, elem);
-                }
-                return arr;
-            },
-            .one => switch (@typeInfo(ptr.child)) {
-                .array => |arr_info| {
-                    if (arr_info.child == u8) {
-                        const slice: []const u8 = value;
-                        return string(allocator, slice);
-                    }
-                    const arr = try Payload.arrPayload(arr_info.len, allocator);
-                    errdefer arr.free(allocator);
-                    for (value.*, 0..) |elem, i| {
-                        arr.arr[i] = try toPayload(allocator, elem);
-                    }
-                    return arr;
-                },
-                else => return toPayload(allocator, value.*),
-            },
-            else => @compileError("toPayload does not support pointer type " ++ @typeName(T)),
-        },
-        .array => |arr_info| {
-            if (arr_info.child == u8) {
-                return string(allocator, &value);
-            }
-            const arr = try Payload.arrPayload(arr_info.len, allocator);
-            errdefer arr.free(allocator);
-            for (value, 0..) |elem, i| {
-                arr.arr[i] = try toPayload(allocator, elem);
-            }
-            return arr;
-        },
-        .@"struct" => |s| {
-            if (s.is_tuple) {
-                const arr = try Payload.arrPayload(s.field_names.len, allocator);
-                errdefer arr.free(allocator);
-                inline for (s.field_names, 0..) |field_name, i| {
-                    arr.arr[i] = try toPayload(allocator, @field(value, field_name));
-                }
-                return arr;
-            } else {
-                var map = Map.init(allocator);
-                errdefer (Payload{ .map = map }).free(allocator);
-                inline for (s.field_names, s.field_types) |field_name, FieldType| {
-                    if (@typeInfo(FieldType) == .optional) {
-                        if (@field(value, field_name)) |inner| {
-                            const encoded = try toPayload(allocator, inner);
-                            errdefer encoded.free(allocator);
-                            try map.putString(field_name, encoded);
-                        }
-                    } else {
-                        const encoded = try toPayload(allocator, @field(value, field_name));
-                        errdefer encoded.free(allocator);
-                        try map.putString(field_name, encoded);
-                    }
-                }
-                return .{ .map = map };
-            }
-        },
-        else => @compileError("toPayload cannot encode type " ++ @typeName(T)),
-    }
-}
-
-/// Decodes a `Payload` into a Zig value of type `T`.
-///
-/// Any heap memory created for strings, slices, `Bytes`, `Ext`, or `Payload`
-/// is allocated with `allocator`. Callers may either pass an `ArenaAllocator`
-/// or release the returned value with `freeDecoded(T, allocator, value)`.
-pub fn fromPayload(comptime T: type, allocator: std.mem.Allocator, payload: Payload) DecodeError!T {
-    if (T == void) {
-        return switch (payload) {
-            .nil => {},
-            else => error.TypeMismatch,
-        };
-    }
-    if (T == Payload) return try payload.deepClone(allocator);
-    if (T == Buffer or T == Window or T == Tabpage) return T.fromPayload(payload);
-    if (T == Bytes) {
-        const bytes = switch (payload) {
-            .bin => |b| b.value(),
-            .str => |s| s.value(),
-            else => return error.TypeMismatch,
-        };
-        return .{ .data = try allocator.dupe(u8, bytes) };
-    }
-    if (T == Ext) {
-        const ext = try expectExt(payload);
-        return .{
-            .type = ext.type,
-            .data = try allocator.dupe(u8, ext.data),
-        };
-    }
-    if (T == Timestamp) {
-        return switch (payload) {
-            .timestamp => |ts| ts,
-            else => error.TypeMismatch,
-        };
-    }
-
-    switch (@typeInfo(T)) {
-        .bool => return expectBool(payload),
-        .int => return expectInt(T, payload),
-        .float => {
-            const f = try expectFloat(payload);
-            return @floatCast(f);
-        },
-        .optional => |opt| {
-            if (payload == .nil) return null;
-            return try fromPayload(opt.child, allocator, payload);
-        },
-        .@"enum" => |enum_info| switch (payload) {
-            .str => |s| return std.meta.stringToEnum(T, s.value()) orelse error.InvalidEnumValue,
-            .int, .uint => {
-                const raw_tag = try expectInt(enum_info.tag_type, payload);
-                return std.enums.fromInt(T, raw_tag) orelse error.InvalidEnumValue;
-            },
-            else => return error.TypeMismatch,
-        },
-        .pointer => |ptr| switch (ptr.size) {
-            .slice => {
-                if (ptr.child == u8) {
-                    const bytes = switch (payload) {
-                        .str => |s| s.value(),
-                        .bin => |b| b.value(),
-                        else => return error.TypeMismatch,
-                    };
-                    if (ptr.sentinel() != null) {
-                        return try allocator.dupeZ(u8, bytes);
-                    }
-                    return try allocator.dupe(u8, bytes);
-                }
-                const arr = try expectArray(payload);
-                const out = try allocator.alloc(ptr.child, arr.len);
-                var decoded_count: usize = 0;
-                errdefer {
-                    for (out[0..decoded_count]) |item| {
-                        freeDecoded(ptr.child, allocator, item);
-                    }
-                    allocator.free(out);
-                }
-                for (arr, 0..) |item, i| {
-                    out[i] = try fromPayload(ptr.child, allocator, item);
-                    decoded_count += 1;
-                }
-                return out;
-            },
-            else => @compileError("fromPayload does not support pointer type " ++ @typeName(T)),
-        },
-        .array => |arr_info| {
-            if (arr_info.child == u8) {
-                const bytes = switch (payload) {
-                    .str => |s| s.value(),
-                    .bin => |b| b.value(),
-                    else => return error.TypeMismatch,
-                };
-                if (bytes.len != arr_info.len) return error.LengthMismatch;
-                var out: T = undefined;
-                @memcpy(&out, bytes);
-                return out;
-            }
-            const arr = try expectArray(payload);
-            if (arr.len != arr_info.len) return error.LengthMismatch;
-            var out: T = undefined;
-            var decoded_count: usize = 0;
-            errdefer {
-                for (out[0..decoded_count]) |item| {
-                    freeDecoded(arr_info.child, allocator, item);
-                }
-            }
-            for (arr, 0..) |item, i| {
-                out[i] = try fromPayload(arr_info.child, allocator, item);
-                decoded_count += 1;
-            }
-            return out;
-        },
-        .@"struct" => |s| {
-            if (s.is_tuple) {
-                const arr = try expectArray(payload);
-                if (arr.len != s.field_names.len) return error.LengthMismatch;
-                var out: T = undefined;
-                var decoded_count: usize = 0;
-                errdefer {
-                    inline for (s.field_names, s.field_types, 0..) |field_name, FieldType, idx| {
-                        if (idx < decoded_count) {
-                            freeDecoded(FieldType, allocator, @field(out, field_name));
-                        }
-                    }
-                }
-                inline for (s.field_names, s.field_types, 0..) |field_name, FieldType, idx| {
-                    @field(out, field_name) = try fromPayload(FieldType, allocator, arr[idx]);
-                    decoded_count += 1;
-                }
-                return out;
-            } else {
-                if (payload != .map) return error.TypeMismatch;
-                var out: T = undefined;
-                var decoded_count: usize = 0;
-                errdefer {
-                    inline for (s.field_names, s.field_types, 0..) |field_name, FieldType, idx| {
-                        if (idx < decoded_count) {
-                            freeDecoded(FieldType, allocator, @field(out, field_name));
-                        }
-                    }
-                }
-                inline for (s.field_names, s.field_types, s.field_attrs, 0..) |field_name, FieldType, attrs, idx| {
-                    if (payload.map.getByString(field_name)) |field_val| {
-                        if (field_val == .nil) {
-                            if (@typeInfo(FieldType) == .optional) {
-                                @field(out, field_name) = null;
-                            } else if (attrs.defaultValue(FieldType)) |def| {
-                                @field(out, field_name) = try cloneOwnedValue(FieldType, allocator, def);
-                            } else {
-                                return error.TypeMismatch;
-                            }
-                        } else {
-                            @field(out, field_name) = try fromPayload(FieldType, allocator, field_val);
-                        }
-                    } else if (attrs.defaultValue(FieldType)) |def| {
-                        @field(out, field_name) = try cloneOwnedValue(FieldType, allocator, def);
-                    } else if (@typeInfo(FieldType) == .optional) {
-                        @field(out, field_name) = null;
-                    } else {
-                        return error.MissingField;
-                    }
-                    decoded_count = idx + 1;
-                }
-                return out;
-            }
-        },
-        else => @compileError("fromPayload cannot decode type " ++ @typeName(T)),
-    }
-}
-
-/// Duplicates any heap-backed portions of a comptime default value so that
-/// `freeDecoded` and `errdefer` cleanup can always free struct fields uniformly.
-fn cloneOwnedValue(comptime T: type, allocator: std.mem.Allocator, value: T) std.mem.Allocator.Error!T {
-    if (T == Payload) return value.deepClone(allocator);
-    if (T == Bytes) return .{ .data = try allocator.dupe(u8, value.data) };
-    if (T == Ext) return .{ .type = value.type, .data = try allocator.dupe(u8, value.data) };
-
-    switch (@typeInfo(T)) {
-        .optional => |opt| {
-            if (value) |inner| {
-                return try cloneOwnedValue(opt.child, allocator, inner);
-            }
-            return null;
-        },
-        .pointer => |ptr| switch (ptr.size) {
-            .slice => {
-                if (ptr.child == u8) {
-                    if (ptr.sentinel() != null) {
-                        return try allocator.dupeZ(u8, value);
-                    }
-                    return try allocator.dupe(u8, value);
-                }
-                const out = try allocator.alloc(ptr.child, value.len);
-                var cloned: usize = 0;
-                errdefer {
-                    for (out[0..cloned]) |item| {
-                        freeDecoded(ptr.child, allocator, item);
-                    }
-                    allocator.free(out);
-                }
-                for (value, 0..) |item, i| {
-                    out[i] = try cloneOwnedValue(ptr.child, allocator, item);
-                    cloned += 1;
-                }
-                return out;
-            },
-            else => return value,
-        },
-        .array => |arr_info| {
-            if (arr_info.child == u8) return value;
-            var out: T = undefined;
-            var cloned: usize = 0;
-            errdefer {
-                for (out[0..cloned]) |item| {
-                    freeDecoded(arr_info.child, allocator, item);
-                }
-            }
-            for (value, 0..) |item, i| {
-                out[i] = try cloneOwnedValue(arr_info.child, allocator, item);
-                cloned += 1;
-            }
-            return out;
-        },
-        .@"struct" => |s| {
-            var out: T = value;
-            var cloned: usize = 0;
-            errdefer {
-                inline for (s.field_names, s.field_types, 0..) |field_name, FieldType, idx| {
-                    if (idx < cloned) {
-                        freeDecoded(FieldType, allocator, @field(out, field_name));
-                    }
-                }
-            }
-            inline for (s.field_names, s.field_types, 0..) |field_name, FieldType, idx| {
-                @field(out, field_name) = try cloneOwnedValue(FieldType, allocator, @field(value, field_name));
-                cloned = idx + 1;
-            }
-            return out;
-        },
-        else => return value,
-    }
-}
-
-/// Frees a value previously returned by `fromPayload(T, allocator, ...)`.
-pub fn freeDecoded(comptime T: type, allocator: std.mem.Allocator, value: T) void {
-    if (T == Payload) {
-        value.free(allocator);
-        return;
-    }
-    if (T == Bytes) {
-        allocator.free(value.data);
-        return;
-    }
-    if (T == Ext) {
-        allocator.free(value.data);
-        return;
-    }
-
-    switch (@typeInfo(T)) {
-        .optional => |opt| {
-            if (value) |inner| {
-                freeDecoded(opt.child, allocator, inner);
-            }
-        },
-        .pointer => |ptr| switch (ptr.size) {
-            .slice => {
-                if (ptr.child != u8) {
-                    for (value) |item| {
-                        freeDecoded(ptr.child, allocator, item);
-                    }
-                }
-                allocator.free(value);
-            },
-            else => {},
-        },
-        .array => |arr_info| {
-            if (arr_info.child != u8) {
-                for (value) |item| {
-                    freeDecoded(arr_info.child, allocator, item);
-                }
-            }
-        },
-        .@"struct" => |s| {
-            if (T == Buffer or T == Window or T == Tabpage or T == Timestamp) return;
-            inline for (s.field_names, s.field_types) |field_name, FieldType| {
-                freeDecoded(FieldType, allocator, @field(value, field_name));
-            }
-        },
-        else => {},
-    }
-}
-
-fn roundTripViaWire(allocator: std.mem.Allocator, payload: Payload, limits: ParseLimits) !Payload {
+fn encodeValueAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-
+    errdefer out.deinit();
     const encoder: Encoder = .{ .writer = &out.writer };
-    try encoder.write(payload);
-
-    var reader: std.Io.Reader = .fixed(out.written());
-    const decoder: Decoder = .{
-        .reader = &reader,
-        .limits = limits,
-    };
-    return try decoder.read(allocator);
+    try encoder.writeValueWithOptions(value, rpc_value_options);
+    return try out.toOwnedSlice();
 }
 
-test "round-trip primitives, numbers, strings, and bytes" {
+test "typed streaming round-trip for primitives, enums, Bytes, and optionals" {
     const allocator = std.testing.allocator;
-
     const Color = enum { red, green, blue };
 
     {
-        const p = try toPayload(allocator, @as(i64, -42));
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(@as(i64, -42), try fromPayload(i64, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, @as(i64, -42));
+        defer allocator.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        const dec: Decoder = .{ .reader = &reader };
+        try std.testing.expectEqual(@as(i64, -42), try dec.readAsWithOptions(i64, allocator, rpc_value_options));
     }
     {
-        const p = try toPayload(allocator, @as(u64, std.math.maxInt(u64)));
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(std.math.maxInt(u64), try fromPayload(u64, allocator, wire));
-        try std.testing.expectError(error.IntegerOverflow, fromPayload(i64, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, std.math.maxInt(u64));
+        defer allocator.free(bytes);
+        var reader1: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(
+            std.math.maxInt(u64),
+            try (Decoder{ .reader = &reader1 }).readAsWithOptions(u64, allocator, rpc_value_options),
+        );
+        var reader2: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectError(
+            MsgPackError.InvalidType,
+            (Decoder{ .reader = &reader2 }).readAsWithOptions(i64, allocator, rpc_value_options),
+        );
     }
     {
-        const p = try toPayload(allocator, @as(i64, std.math.minInt(i64)));
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(std.math.minInt(i64), try fromPayload(i64, allocator, wire));
-        try std.testing.expectError(error.IntegerOverflow, fromPayload(u64, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, std.math.minInt(i64));
+        defer allocator.free(bytes);
+        var reader1: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(
+            std.math.minInt(i64),
+            try (Decoder{ .reader = &reader1 }).readAsWithOptions(i64, allocator, rpc_value_options),
+        );
+        var reader2: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectError(
+            MsgPackError.InvalidType,
+            (Decoder{ .reader = &reader2 }).readAsWithOptions(u64, allocator, rpc_value_options),
+        );
     }
     {
-        const p = try toPayload(allocator, true);
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(true, try fromPayload(bool, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, true);
+        defer allocator.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(true, try (Decoder{ .reader = &reader }).readAs(bool, allocator));
     }
     {
-        const p = try toPayload(allocator, @as(f64, 3.25));
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(@as(f64, 3.25), try fromPayload(f64, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, @as(f64, 3.25));
+        defer allocator.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(@as(f64, 3.25), try (Decoder{ .reader = &reader }).readAs(f64, allocator));
     }
     {
-        const p = try toPayload(allocator, "hello znvim");
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        const decoded = try fromPayload([]const u8, allocator, wire);
-        defer freeDecoded([]const u8, allocator, decoded);
-        try std.testing.expectEqualStrings("hello znvim", decoded);
+        const bytes = try encodeValueAlloc(allocator, "hello znvim");
+        defer allocator.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        const parsed = try (Decoder{ .reader = &reader }).parseAs([]const u8, allocator);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("hello znvim", parsed.value);
     }
     {
-        const p = try toPayload(allocator, Bytes{ .data = &.{ 0, 1, 2, 255 } });
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        const decoded = try fromPayload(Bytes, allocator, wire);
-        defer freeDecoded(Bytes, allocator, decoded);
-        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, decoded.data);
+        const bytes = try encodeValueAlloc(allocator, Bytes{ .data = &.{ 0, 1, 2, 255 } });
+        defer allocator.free(bytes);
+        const wire = try decodeBorrowed(bytes, allocator);
+        defer wire.freeBorrowed(allocator);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, try expectBinary(wire));
+
+        var reader: std.Io.Reader = .fixed(bytes);
+        const parsed = try (Decoder{ .reader = &reader }).parseAs(Bytes, allocator);
+        defer parsed.deinit();
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 255 }, parsed.value.data);
     }
     {
-        const p = try toPayload(allocator, Color.green);
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(Color.green, try fromPayload(Color, allocator, wire));
+        const bytes = try encodeValueAlloc(allocator, Color.green);
+        defer allocator.free(bytes);
+        const wire = try decodeBorrowed(bytes, allocator);
+        defer wire.freeBorrowed(allocator);
+        try std.testing.expectEqualStrings("green", try expectString(wire));
+
+        var reader: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(
+            Color.green,
+            try (Decoder{ .reader = &reader }).readAsWithOptions(Color, allocator, rpc_value_options),
+        );
     }
     {
-        const p = try toPayload(allocator, null);
-        defer p.free(allocator);
-        const wire = try roundTripViaWire(allocator, p, .{});
-        defer wire.free(allocator);
-        try std.testing.expectEqual(@as(?i32, null), try fromPayload(?i32, allocator, wire));
-        try fromPayload(void, allocator, wire);
+        const bytes = try encodeValueAlloc(allocator, null);
+        defer allocator.free(bytes);
+        var reader1: std.Io.Reader = .fixed(bytes);
+        try std.testing.expectEqual(@as(?i32, null), try (Decoder{ .reader = &reader1 }).readAs(?i32, allocator));
+        var reader2: std.Io.Reader = .fixed(bytes);
+        try (Decoder{ .reader = &reader2 }).readAs(void, allocator);
     }
 }
 
@@ -890,23 +512,20 @@ test "Buffer, Window, Tabpage ext round-trip and validation" {
 
     const ids = [_]i64{ 0, 1, 7, 127, 128, 65535, 1_000_000, -1, -1000 };
     for (ids) |id| {
-        const buf_payload = try toPayload(allocator, Buffer.init(id));
-        defer buf_payload.free(allocator);
-        const buf_wire = try roundTripViaWire(allocator, buf_payload, .{});
-        defer buf_wire.free(allocator);
-        try std.testing.expectEqual(id, (try fromPayload(Buffer, allocator, buf_wire)).id);
+        const buf_bytes = try encodeValueAlloc(allocator, Buffer.init(id));
+        defer allocator.free(buf_bytes);
+        var buf_reader: std.Io.Reader = .fixed(buf_bytes);
+        try std.testing.expectEqual(id, (try (Decoder{ .reader = &buf_reader }).readAs(Buffer, allocator)).id);
 
-        const win_payload = try toPayload(allocator, Window.init(id));
-        defer win_payload.free(allocator);
-        const win_wire = try roundTripViaWire(allocator, win_payload, .{});
-        defer win_wire.free(allocator);
-        try std.testing.expectEqual(id, (try fromPayload(Window, allocator, win_wire)).id);
+        const win_bytes = try encodeValueAlloc(allocator, Window.init(id));
+        defer allocator.free(win_bytes);
+        var win_reader: std.Io.Reader = .fixed(win_bytes);
+        try std.testing.expectEqual(id, (try (Decoder{ .reader = &win_reader }).readAs(Window, allocator)).id);
 
-        const tab_payload = try toPayload(allocator, Tabpage.init(id));
-        defer tab_payload.free(allocator);
-        const tab_wire = try roundTripViaWire(allocator, tab_payload, .{});
-        defer tab_wire.free(allocator);
-        try std.testing.expectEqual(id, (try fromPayload(Tabpage, allocator, tab_wire)).id);
+        const tab_bytes = try encodeValueAlloc(allocator, Tabpage.init(id));
+        defer allocator.free(tab_bytes);
+        var tab_reader: std.Io.Reader = .fixed(tab_bytes);
+        try std.testing.expectEqual(id, (try (Decoder{ .reader = &tab_reader }).readAs(Tabpage, allocator)).id);
     }
 
     // Wrong ext type
@@ -914,21 +533,29 @@ test "Buffer, Window, Tabpage ext round-trip and validation" {
     defer buf_payload.free(allocator);
     try std.testing.expectError(error.UnexpectedExtType, Window.fromPayload(buf_payload));
 
+    const buf_bytes = try encodeValueAlloc(allocator, Buffer.init(42));
+    defer allocator.free(buf_bytes);
+    var bad_win_reader: std.Io.Reader = .fixed(buf_bytes);
+    try std.testing.expectError(
+        error.UnexpectedExtType,
+        (Decoder{ .reader = &bad_win_reader }).readAs(Window, allocator),
+    );
+
     // Malformed ext payload
-    var bad_ext = try Payload.extToPayload(0, &.{}, allocator);
+    const bad_ext = try Payload.extToPayload(0, &.{}, allocator);
     defer bad_ext.free(allocator);
     try std.testing.expectError(error.InvalidExtHandle, Buffer.fromPayload(bad_ext));
 
-    var str_ext = try Payload.extToPayload(0, &.{ 0xa1, 'x' }, allocator);
+    const str_ext = try Payload.extToPayload(0, &.{ 0xa1, 'x' }, allocator);
     defer str_ext.free(allocator);
     try std.testing.expectError(error.InvalidExtHandle, Buffer.fromPayload(str_ext));
 
-    var trailing_ext = try Payload.extToPayload(0, &.{ 0x01, 0x02 }, allocator);
+    const trailing_ext = try Payload.extToPayload(0, &.{ 0x01, 0x02 }, allocator);
     defer trailing_ext.free(allocator);
     try std.testing.expectError(error.InvalidExtHandle, Buffer.fromPayload(trailing_ext));
 }
 
-test "comptime struct, tuple, and slice round-trip with defaults and optionals" {
+test "typed struct, defaults, unknown field skip, and tuple round-trip" {
     const allocator = std.testing.allocator;
 
     const Nested = struct {
@@ -943,42 +570,53 @@ test "comptime struct, tuple, and slice round-trip with defaults and optionals" 
         .blocking = false,
         .note = null,
     };
+    const encoded = try encodeValueAlloc(allocator, input);
+    defer allocator.free(encoded);
 
-    const payload = try toPayload(allocator, input);
-    defer payload.free(allocator);
+    var r1: std.Io.Reader = .fixed(encoded);
+    const parsed = try (Decoder{ .reader = &r1 }).parseAsWithOptions(Nested, allocator, rpc_value_options);
+    defer parsed.deinit();
 
-    // Null optional field `note` should be omitted from map.
-    try std.testing.expectEqual(@as(?Payload, null), try payload.mapGet("note"));
+    try std.testing.expectEqualStrings("n", parsed.value.mode);
+    try std.testing.expectEqual(false, parsed.value.blocking);
+    try std.testing.expectEqualStrings("default-label", parsed.value.label);
+    try std.testing.expectEqual(@as(?[]const u8, null), parsed.value.note);
 
-    const wire = try roundTripViaWire(allocator, payload, .{});
-    defer wire.free(allocator);
+    // Partial map with defaults and an unknown field to skip
+    var map = Payload.mapPayload(allocator);
+    defer map.free(allocator);
+    try map.mapPut("mode", try string(allocator, "i"));
+    try map.mapPut("blocking", boolean(true));
+    try map.mapPut("extra", try string(allocator, "ignored"));
 
-    const decoded = try fromPayload(Nested, allocator, wire);
-    defer freeDecoded(Nested, allocator, decoded);
+    var map_out: std.Io.Writer.Allocating = .init(allocator);
+    defer map_out.deinit();
+    try (Encoder{ .writer = &map_out.writer }).write(map);
 
-    try std.testing.expectEqualStrings("n", decoded.mode);
-    try std.testing.expectEqual(false, decoded.blocking);
-    try std.testing.expectEqualStrings("default-label", decoded.label);
-    try std.testing.expectEqual(@as(?[]const u8, null), decoded.note);
+    var r2: std.Io.Reader = .fixed(map_out.written());
+    const partial_parsed = try (Decoder{ .reader = &r2 }).parseAsWithOptions(Nested, allocator, rpc_value_options);
+    defer partial_parsed.deinit();
+    try std.testing.expectEqualStrings("i", partial_parsed.value.mode);
+    try std.testing.expectEqual(true, partial_parsed.value.blocking);
+    try std.testing.expectEqualStrings("default-label", partial_parsed.value.label);
+    try std.testing.expectEqual(@as(?[]const u8, null), partial_parsed.value.note);
 
-    // Tuple + slice round-trip
-    const tuple_payload = try toPayload(allocator, .{ Buffer.init(3), &[_][]const u8{ "a", "b" }, true });
-    defer tuple_payload.free(allocator);
-    const tuple_wire = try roundTripViaWire(allocator, tuple_payload, .{});
-    defer tuple_wire.free(allocator);
-
+    // Tuple + nested slice round-trip
+    const tuple_bytes = try encodeValueAlloc(allocator, .{ Buffer.init(3), &[_][]const u8{ "a", "b" }, true });
+    defer allocator.free(tuple_bytes);
+    var r3: std.Io.Reader = .fixed(tuple_bytes);
     const DecodedTuple = struct { Buffer, []const []const u8, bool };
-    const tuple_decoded = try fromPayload(DecodedTuple, allocator, tuple_wire);
-    defer freeDecoded(DecodedTuple, allocator, tuple_decoded);
+    const tuple_parsed = try (Decoder{ .reader = &r3 }).parseAsWithOptions(DecodedTuple, allocator, rpc_value_options);
+    defer tuple_parsed.deinit();
 
-    try std.testing.expectEqual(@as(i64, 3), tuple_decoded[0].id);
-    try std.testing.expectEqual(@as(usize, 2), tuple_decoded[1].len);
-    try std.testing.expectEqualStrings("a", tuple_decoded[1][0]);
-    try std.testing.expectEqualStrings("b", tuple_decoded[1][1]);
-    try std.testing.expectEqual(true, tuple_decoded[2]);
+    try std.testing.expectEqual(@as(i64, 3), tuple_parsed.value[0].id);
+    try std.testing.expectEqual(@as(usize, 2), tuple_parsed.value[1].len);
+    try std.testing.expectEqualStrings("a", tuple_parsed.value[1][0]);
+    try std.testing.expectEqualStrings("b", tuple_parsed.value[1][1]);
+    try std.testing.expectEqual(true, tuple_parsed.value[2]);
 }
 
-test "partial decode failure cleans up without leaking" {
+test "parseAs cleans up partial allocations on failure without leaking" {
     const allocator = std.testing.allocator;
 
     const Partial = struct {
@@ -992,15 +630,67 @@ test "partial decode failure cleans up without leaking" {
     try map.mapPut("first", try string(allocator, "allocated"));
     try map.mapPut("third", try string(allocator, "not-an-int"));
 
-    try std.testing.expectError(error.TypeMismatch, fromPayload(Partial, allocator, map));
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try (Encoder{ .writer = &out.writer }).write(map);
+
+    var r1: std.Io.Reader = .fixed(out.written());
+    try std.testing.expectError(
+        MsgPackError.InvalidType,
+        (Decoder{ .reader = &r1 }).parseAsWithOptions(Partial, allocator, rpc_value_options),
+    );
 
     // Slice partial failure
-    var arr = try Payload.arrPayload(2, allocator);
-    defer arr.free(allocator);
-    arr.arr[0] = try string(allocator, "ok");
-    arr.arr[1] = boolean(false);
+    const slice_bytes = try encodeValueAlloc(allocator, .{ "ok", false });
+    defer allocator.free(slice_bytes);
+    var r2: std.Io.Reader = .fixed(slice_bytes);
+    try std.testing.expectError(
+        MsgPackError.InvalidType,
+        (Decoder{ .reader = &r2 }).parseAsWithOptions([]const []const u8, allocator, rpc_value_options),
+    );
+}
 
-    try std.testing.expectError(error.TypeMismatch, fromPayload([]const []const u8, allocator, arr));
+test "expectInt, asI64, asU64, and expectFloat handle int and uint ranges" {
+    try std.testing.expectEqual(@as(i64, -7), try expectInt(i64, int(-7)));
+    try std.testing.expectEqual(@as(i64, 9), try expectInt(i64, uint(9)));
+    try std.testing.expectEqual(@as(u64, 9), try expectInt(u64, int(9)));
+    try std.testing.expectEqual(@as(i64, 9), asI64(uint(9)).?);
+    try std.testing.expectEqual(@as(u64, 9), asU64(int(9)).?);
+    try std.testing.expectEqual(@as(?u64, null), asU64(int(-1)));
+    try std.testing.expectError(error.IntegerOverflow, expectInt(u64, int(-1)));
+    try std.testing.expectError(error.IntegerOverflow, expectInt(i64, uint(std.math.maxInt(u64))));
+    try std.testing.expectError(error.TypeMismatch, expectInt(i64, boolean(true)));
+    try std.testing.expectEqual(@as(f64, -12.0), try expectFloat(int(-12)));
+    try std.testing.expectEqual(@as(f64, 42.0), try expectFloat(uint(42)));
+}
+
+test "SliceDecoder borrows string, binary, and ext slices without copying" {
+    const allocator = std.testing.allocator;
+    const encoded = try encodeValueAlloc(allocator, .{
+        "borrowed-str",
+        Bytes{ .data = &.{ 1, 2, 3, 4 } },
+        Buffer.init(11),
+    });
+    defer allocator.free(encoded);
+
+    const payload = try decodeBorrowed(encoded, allocator);
+    defer payload.freeBorrowed(allocator);
+
+    const arr = try expectArray(payload);
+    try std.testing.expectEqual(@as(usize, 3), arr.len);
+
+    const s = try expectString(arr[0]);
+    const b = try expectBinary(arr[1]);
+    const e = try expectExt(arr[2]);
+    const base = @intFromPtr(encoded.ptr);
+    const end = base + encoded.len;
+
+    try std.testing.expectEqualStrings("borrowed-str", s);
+    try std.testing.expect(@intFromPtr(s.ptr) >= base and @intFromPtr(s.ptr) < end);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, b);
+    try std.testing.expect(@intFromPtr(b.ptr) >= base and @intFromPtr(b.ptr) < end);
+    try std.testing.expect(@intFromPtr(e.data.ptr) >= base and @intFromPtr(e.data.ptr) < end);
+    try std.testing.expectEqual(@as(i64, 11), (try Buffer.fromPayload(arr[2])).id);
 }
 
 test "truncated and limit-exceeding inputs fail cleanly without leaks" {
