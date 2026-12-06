@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zig_msgpack = .{
-            .url = "https://github.com/zigcc/zig-msgpack/archive/refs/tags/0.0.19.tar.gz",
-            .hash = "zig_msgpack-0.0.19-evvueNR-BQBqKazGShn1eDXelQwAQz60su5SfPNB9lQk",
+            .url = "https://github.com/zigcc/zig-msgpack/archive/refs/tags/0.0.20.tar.gz",
+            .hash = "zig_msgpack-0.0.20-evvueDoqBwDEyIBVtBL7BEeWMiTzO-triFca1ie3B6Hw",
         },
     },
     .paths = .{
