@@ -66,7 +66,7 @@ znvim/
 
 ### 3. Transport Layer (`src/transport/`)
 - Every concrete transport is heap-allocated via `allocator.create(T)` **before** binding `&self.read_buf` / `&self.write_buf` to `std.Io.Reader` / `std.Io.Writer` so internal buffer slices never dangle on moves.
-- `TimedNetReader` and `TimedFileReader` use `operateWithTimeout`, which manages `std.Io.Batch` with `defer batch.cancel(io)` and falls back to `io.operate(op)` on `error.ConcurrencyUnavailable`.
+- `TimedNetReader` and `TimedFileReader` use `operateWithTimeout`, which manages `std.Io.Batch` with `defer batch.cancel(io)` and falls back to `io.operate(op)` on `error.ConcurrencyUnavailable`; on Windows overlapped `std.Io.File` handles, `TimedFileReader` uses `NtReadFile` + `NtCancelIoFileEx` directly so read timeouts cancel cleanly without blocking or dropping bytes.
 - `TcpSocket.connect` passes `.timeout = .none` in `IpAddress.ConnectOptions` because Zig 0.17.1's `std.Io.Threaded` panics if a connect timeout is non-`.none`; read timeouts still use `TimedNetReader`.
 - `WindowsPipe` opens `CreateFileW` with `FILE_FLAG_OVERLAPPED` and wraps the `HANDLE` in `std.Io.File{ .handle = handle, .flags = .{ .nonblocking = true } }`.
 - `ChildProcess` spawns `nvim --headless --embed` via `std.process.spawn` and cleans up solely via `child.kill(io)` (which closes `stdin`/`stdout`/`stderr` and reaps the child).
