@@ -297,7 +297,9 @@ test "parseApiInfo extracts version, functions, ui_events, and types" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var payload = try msgpack.toPayload(allocator, .{
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try (msgpack.Encoder{ .writer = &out.writer }).writeValueWithOptions(.{
         @as(i64, 5),
         .{
             .version = .{
@@ -337,8 +339,9 @@ test "parseApiInfo extracts version, functions, ui_events, and types" {
                 },
             },
         },
-    });
-    defer payload.free(allocator);
+    }, msgpack.rpc_value_options);
+    const payload = try msgpack.decodeBorrowed(out.written(), allocator);
+    defer payload.freeBorrowed(allocator);
 
     const info = try parseApiInfo(arena.allocator(), payload);
     try std.testing.expectEqual(@as(i64, 5), info.channel_id);
@@ -370,13 +373,16 @@ test "parseApiInfo rejects malformed metadata without leaking" {
     const not_arr = msgpack.int(1);
     try std.testing.expectError(error.InvalidFormat, parseApiInfo(arena.allocator(), not_arr));
 
-    const missing_fields = try msgpack.toPayload(allocator, .{ @as(i64, 1), .{ .version = .{
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try (msgpack.Encoder{ .writer = &out.writer }).writeValueWithOptions(.{ @as(i64, 1), .{ .version = .{
         .major = 0,
         .minor = 12,
         .patch = 0,
         .api_level = 13,
         .api_compatible = 0,
-    } } });
-    defer missing_fields.free(allocator);
+    } } }, msgpack.rpc_value_options);
+    const missing_fields = try msgpack.decodeBorrowed(out.written(), allocator);
+    defer missing_fields.freeBorrowed(allocator);
     try std.testing.expectError(error.MissingField, parseApiInfo(arena.allocator(), missing_fields));
 }

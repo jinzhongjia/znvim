@@ -26,6 +26,11 @@ pub const Request = struct {
         allocator.free(self.method);
         (msgpack.Payload{ .arr = self.params }).free(allocator);
     }
+
+    /// Releases container allocations for a borrowed message decoded with `SliceDecoder`.
+    pub fn deinitBorrowed(self: Request, allocator: std.mem.Allocator) void {
+        (msgpack.Payload{ .arr = self.params }).freeBorrowed(allocator);
+    }
 };
 
 /// An RPC response message (`[1, msgid, err, result]`).
@@ -39,6 +44,12 @@ pub const Response = struct {
         self.err.free(allocator);
         self.result.free(allocator);
     }
+
+    /// Releases container allocations for a borrowed message decoded with `SliceDecoder`.
+    pub fn deinitBorrowed(self: Response, allocator: std.mem.Allocator) void {
+        self.err.freeBorrowed(allocator);
+        self.result.freeBorrowed(allocator);
+    }
 };
 
 /// An RPC notification message (`[2, method, params]`).
@@ -50,6 +61,11 @@ pub const Notification = struct {
     pub fn deinit(self: Notification, allocator: std.mem.Allocator) void {
         allocator.free(self.method);
         (msgpack.Payload{ .arr = self.params }).free(allocator);
+    }
+
+    /// Releases container allocations for a borrowed message decoded with `SliceDecoder`.
+    pub fn deinitBorrowed(self: Notification, allocator: std.mem.Allocator) void {
+        (msgpack.Payload{ .arr = self.params }).freeBorrowed(allocator);
     }
 };
 
@@ -65,6 +81,15 @@ pub const Message = union(MessageType) {
             .request => |req| req.deinit(allocator),
             .response => |resp| resp.deinit(allocator),
             .notification => |notif| notif.deinit(allocator),
+        }
+    }
+
+    /// Releases container allocations for a borrowed message decoded with `SliceDecoder`.
+    pub fn deinitBorrowed(self: Message, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .request => |req| req.deinitBorrowed(allocator),
+            .response => |resp| resp.deinitBorrowed(allocator),
+            .notification => |notif| notif.deinitBorrowed(allocator),
         }
     }
 };

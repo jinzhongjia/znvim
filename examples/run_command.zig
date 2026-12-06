@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.deinit();
 
     try client.notify("nvim_command", .{cmd});
-    var res = try client.callOwned(znvim.msgpack.Payload, "nvim_eval", .{"get(g:, 'znvim_cmd_ran', 0)"});
+    const res = try client.callOwned(znvim.msgpack.Payload, "nvim_eval", .{"get(g:, 'znvim_cmd_ran', 0)"});
     defer res.deinit();
 
     try out.print("Sent notification: {s}\n", .{cmd});

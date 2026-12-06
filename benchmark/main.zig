@@ -33,7 +33,7 @@ fn benchGetMode(client: *znvim.Client, io: std.Io, iterations: usize) !Benchmark
     const start = std.Io.Clock.awake.now(io);
     for (0..iterations) |_| {
         const t0 = std.Io.Clock.awake.now(io);
-        var res = try client.callOwned(Mode, "nvim_get_mode", .{});
+        const res = try client.callOwned(Mode, "nvim_get_mode", .{});
         res.deinit();
         const dt = t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
         min_ns = @min(min_ns, dt);

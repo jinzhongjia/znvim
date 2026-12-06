@@ -24,9 +24,13 @@ pub const rpc = struct {
     pub const EncodeRpcError = codec.EncodeRpcError;
     pub const DecodeRpcError = codec.DecodeRpcError;
     pub const encodeRequest = codec.encodeRequest;
+    pub const encodeRequestTyped = codec.encodeRequestTyped;
     pub const encodeResponse = codec.encodeResponse;
+    pub const encodeResponseTyped = codec.encodeResponseTyped;
     pub const encodeNotification = codec.encodeNotification;
+    pub const encodeNotificationTyped = codec.encodeNotificationTyped;
     pub const decodeMessage = codec.decodeMessage;
+    pub const decodeMessageBorrowed = codec.decodeMessageBorrowed;
 };
 
 pub const Client = client.Client;
@@ -42,7 +46,9 @@ pub const Buffer = msgpack.Buffer;
 pub const Window = msgpack.Window;
 pub const Tabpage = msgpack.Tabpage;
 pub const Bytes = msgpack.Bytes;
+pub const Parsed = msgpack.Parsed;
 pub const Owned = msgpack.Owned;
+pub const ValueOptions = msgpack.ValueOptions;
 
 pub const ApiInfo = api.ApiInfo;
 pub const ApiVersion = api.ApiVersion;

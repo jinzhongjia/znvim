@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
         \\vim.rpcnotify(ch, "zig_status", "ready")
         \\return vim.rpcrequest(ch, "zig_greet", "Neovim")
     ;
-    var reply = try client.callOwned([]const u8, "nvim_exec_lua", .{ lua, .{info.channel_id} });
+    const reply = try client.callOwned([]const u8, "nvim_exec_lua", .{ lua, .{info.channel_id} });
     defer reply.deinit();
 
     try out.print("Lua received reply: {s}\n", .{reply.value});
