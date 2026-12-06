@@ -1,6 +1,7 @@
 //! Transport abstraction and shared `std.Io` buffered reader/writer adapters.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const unix = @import("unix.zig");
 pub const pipe_windows = @import("pipe_windows.zig");
@@ -296,6 +297,90 @@ pub const TimedFileReader = struct {
 
     const max_iovecs_len = 8;
 
+    const WindowsAsyncFileRead = if (builtin.os.tag == .windows) struct {
+        const windows = std.os.windows;
+
+        fn flagApc(
+            apc_context: ?*anyopaque,
+            _: *windows.IO_STATUS_BLOCK,
+            _: windows.ULONG,
+        ) align(std.Io.Threaded.apc_align) callconv(.winapi) void {
+            const done: *bool = @ptrCast(@alignCast(apc_context.?));
+            done.* = true;
+        }
+
+        fn readWithTimeout(
+            io: std.Io,
+            file: std.Io.File,
+            data: []const []u8,
+            timeout: std.Io.Timeout,
+        ) (std.Io.Operation.FileReadStreaming.UnendingError || error{ EndOfStream, Timeout })!usize {
+            var index: usize = 0;
+            while (index < data.len and data[index].len == 0) index += 1;
+            if (index == data.len) return 0;
+            const buffer = data[index];
+            const short_len = std.math.lossyCast(windows.ULONG, buffer.len);
+
+            const deadline = timeout.toTimestamp(io);
+            var iosb: windows.IO_STATUS_BLOCK = undefined;
+            var done: bool = false;
+
+            switch (windows.ntdll.NtReadFile(
+                file.handle,
+                null,
+                &flagApc,
+                &done,
+                &iosb,
+                buffer.ptr,
+                short_len,
+                null,
+                null,
+            )) {
+                .PENDING, .SUCCESS => {
+                    while (!done) {
+                        const rem_ns: i96 = if (deadline) |dl|
+                            dl.durationFromNow(io).raw.nanoseconds
+                        else
+                            std.math.maxInt(i96);
+
+                        if (rem_ns <= 0) {
+                            // Cancel FIRST, then wait alertably for the completion/cancel APC.
+                            // Avoids Zig 0.17.1 Threaded.batchCancel waiting indefinitely for an APC
+                            // before calling NtCancelIoFileEx (which stalled until data arrived and dropped bytes).
+                            var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
+                            _ = windows.ntdll.NtCancelIoFileEx(file.handle, &iosb, &cancel_iosb);
+                            const infinite: windows.LARGE_INTEGER = std.math.minInt(windows.LARGE_INTEGER);
+                            while (!done) {
+                                _ = windows.ntdll.NtDelayExecution(.TRUE, &infinite);
+                            }
+                            break;
+                        }
+
+                        const rem_100ns: i128 = @divFloor(@as(i128, rem_ns) + 99, 100);
+                        const clamped: i64 = @max(@as(i64, @intCast(@min(rem_100ns, @as(i128, std.math.maxInt(i64))))), 1);
+                        var delay_interval: windows.LARGE_INTEGER = -clamped;
+                        _ = windows.ntdll.NtDelayExecution(.TRUE, &delay_interval);
+                    }
+                },
+                else => |status| iosb.u.Status = status,
+            }
+
+            // If data arrived in the race window before NtCancelIoFileEx took effect,
+            // iosb.u.Status is .SUCCESS and we return those bytes without dropping any data.
+            return switch (iosb.u.Status) {
+                .SUCCESS => iosb.Information,
+                .CANCELLED => error.Timeout,
+                .END_OF_FILE, .PIPE_BROKEN, .PIPE_CLOSING => error.EndOfStream,
+                .INVALID_HANDLE => error.NotOpenForReading,
+                .INVALID_DEVICE_REQUEST => error.IsDir,
+                .FILE_LOCK_CONFLICT => error.LockViolation,
+                .ACCESS_DENIED => error.AccessDenied,
+                .INVALID_USER_BUFFER, .NO_MEMORY, .QUOTA_EXCEEDED => error.SystemResources,
+                else => error.Unexpected,
+            };
+        }
+    } else struct {};
+
     /// Creates a `TimedFileReader` backed by `buffer`.
     pub fn init(file: std.Io.File, io: std.Io, buffer: []u8) TimedFileReader {
         return .{
@@ -328,23 +413,37 @@ pub const TimedFileReader = struct {
         const dest = iovecs_buffer[0..dest_n];
         std.debug.assert(dest[0].len > 0);
 
-        const op_res = operateWithTimeout(r.io, .{ .file_read_streaming = .{
-            .file = r.file,
-            .data = dest,
-        } }, r.timeout) catch |err| {
-            r.err = switch (err) {
-                error.Timeout => error.Timeout,
-                error.Canceled => error.Canceled,
+        const n: usize = if (builtin.os.tag == .windows and r.timeout != .none and r.file.flags.nonblocking) blk: {
+            break :blk WindowsAsyncFileRead.readWithTimeout(r.io, r.file, dest, r.timeout) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                error.Timeout => {
+                    r.err = error.Timeout;
+                    return error.ReadFailed;
+                },
+                else => |e| {
+                    r.err = mapFileReadError(e);
+                    return error.ReadFailed;
+                },
             };
-            return error.ReadFailed;
-        };
-
-        const n = op_res.file_read_streaming catch |err| switch (err) {
-            error.EndOfStream => return error.EndOfStream,
-            else => |e| {
-                r.err = mapFileReadError(e);
+        } else blk: {
+            const op_res = operateWithTimeout(r.io, .{ .file_read_streaming = .{
+                .file = r.file,
+                .data = dest,
+            } }, r.timeout) catch |err| {
+                r.err = switch (err) {
+                    error.Timeout => error.Timeout,
+                    error.Canceled => error.Canceled,
+                };
                 return error.ReadFailed;
-            },
+            };
+
+            break :blk op_res.file_read_streaming catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                else => |e| {
+                    r.err = mapFileReadError(e);
+                    return error.ReadFailed;
+                },
+            };
         };
         if (n > data_size) {
             r.interface.end += n - data_size;
