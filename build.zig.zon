@@ -1,20 +1,19 @@
 .{
     .name = .znvim,
-    .version = "1.0.0",
+    .version = "2.0.0",
     .fingerprint = 0x79f956aa821de333, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.15.1",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zig_msgpack = .{
-            .url = "https://github.com/zigcc/zig-msgpack/archive/refs/tags/0.0.14.tar.gz",
-            .hash = "zig_msgpack-0.0.14-evvueBpfAwBSXibTQiU8q43njtWmdnHKPguZASsrZz7k",
+            .url = "https://github.com/zigcc/zig-msgpack/archive/refs/tags/0.0.19.tar.gz",
+            .hash = "zig_msgpack-0.0.19-evvueNR-BQBqKazGShn1eDXelQwAQz60su5SfPNB9lQk",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
-        // For example...
-        //"LICENSE",
-        //"README.md",
+        "LICENSE",
+        "README.md",
     },
 }
