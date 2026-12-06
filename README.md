@@ -1,38 +1,37 @@
 # znvim
 
-A lightweight Neovim RPC client for Zig that discovers the runtime API via `nvim_get_api_info`, manages transports, and ships a high-level MessagePack helper so application code never needs to touch the raw `zig-msgpack` API.
+A lightweight, thread-safe Neovim MessagePack-RPC client library written in Zig (`0.17.x`), built directly on Zig's `std.Io` streaming I/O model and [`zig-msgpack`](https://github.com/zigcc/zig-msgpack).
 
 ## Highlights
 
-- **Runtime API discovery** – obtain structured metadata (`ApiInfo`, `ApiFunction`, `ApiParameter`) describing exactly what the connected Neovim instance exposes.
-- **Multiple transports** – talk to Neovim over Unix sockets, TCP, stdio pipes, named pipes on Windows, or auto-spawned `nvim --embed` processes.
-- **Allocator-friendly client** – the caller keeps ownership of allocations and can decide how long payloads live.
-- **MessagePack façade** – `znvim.msgpack` wraps `zig-msgpack` with ergonomic constructors (`msgpack.array`, `msgpack.object`, `msgpack.encode`, …) plus type-safe readers (`msgpack.expectString`, `msgpack.asArray`, …).
-- **Examples ready to build** – `zig build examples` produces runnable binaries that demonstrate common workflows.
+- **Zig 0.17 `std.Io` native** – transports stream directly through `std.Io.Reader` and `std.Io.Writer` with explicit `std.Io` context, `std.Io.Mutex` synchronization, `std.Io.Batch`-backed timeouts, and `std.process.spawn` child management.
+- **Comptime Zig ↔ MessagePack marshaling** – call Neovim APIs directly with Zig tuples and decode typed structs, slices, and Neovim extension handles (`Buffer`, `Window`, `Tabpage`) via `client.call`, `client.callAlloc`, and `client.callOwned`.
+- **Powered by `zig-msgpack` with thin facade** – zero-copy streaming `Encoder`/`Decoder` on `std.Io` with depth/size limits (`ParseLimits`), plus ergonomic constructors, `Bytes` binary wrapper, and `Owned(T)` arena cleanup.
+- **Bidirectional RPC** – handle incoming notifications and Neovim `rpcrequest` callbacks via synchronous handlers or bounded FIFO queues (`popNotification` / `popRequest`).
+- **Cross-platform transports** – POSIX Unix sockets, Windows named pipes, TCP, stdio, embedded child processes (`nvim --headless --embed`), and custom/in-memory transports.
+- **Runtime API discovery** – automatically fetches and parses `nvim_get_api_info` (`ApiInfo`, `ApiVersion`, `ApiFunction`, `ApiUiEvent`, `ApiType`).
 
 ## Requirements
 
-- Zig 0.15.x
-- A running Neovim instance compiled with `--embed` support (standard builds already have it)
+- Zig `0.17.x` (`minimum_zig_version = "0.17.0"`)
+- Neovim with `--embed` support (for live child/socket sessions and integration tests)
 
 ## Installation
 
-Add the package to your project using `zig fetch`:
+Add `znvim` to your `build.zig.zon`:
 
 ```sh
 zig fetch --save https://github.com/jinzhongjia/znvim/archive/main.tar.gz
 ```
 
-Wire the module in `build.zig`:
+Wire the module in your `build.zig`:
 
 ```zig
 const znvim_dep = b.dependency("znvim", .{
     .target = target,
     .optimize = optimize,
 });
-const znvim = znvim_dep.module("znvim");
-
-exe.root_module.addImport("znvim", znvim);
+exe.root_module.addImport("znvim", znvim_dep.module("znvim"));
 ```
 
 ## Quick Start
@@ -40,117 +39,110 @@ exe.root_module.addImport("znvim", znvim);
 ```zig
 const std = @import("std");
 const znvim = @import("znvim");
-const msgpack = znvim.msgpack;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer switch (gpa.deinit()) {
-        .ok => {},
-        .leak => std.debug.print("warning: leaked allocations\n", .{}),
-    };
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    const address = std.process.getEnvVarOwned(allocator, "NVIM_LISTEN_ADDRESS") catch {
-        std.debug.print("Set NVIM_LISTEN_ADDRESS to your Neovim socket before running.\n", .{});
-        return error.MissingAddress;
-    };
-    defer allocator.free(address);
-
-    var client = try znvim.Client.init(allocator, .{ .socket_path = address });
+    var client = try znvim.Client.connect(allocator, io, .{
+        .transport = .{ .child = .{ .extra_args = &.{"--clean"} } },
+        .timeout_ms = 5000,
+    });
     defer client.deinit();
-    try client.connect();
 
-    // Ask Neovim to evaluate a small expression.
-    const expr = try msgpack.string(allocator, "join(['zig', 'nvim'], '-')");
-    defer msgpack.free(expr, allocator);
+    // Typed integer result (no caller allocation needed)
+    const sum = try client.call(i64, "nvim_eval", .{"10 + 20"});
+    std.debug.assert(sum == 30);
 
-    const params = [_]msgpack.Value{expr};
-    const response = try client.request("vim_eval", &params);
-    defer msgpack.free(response, allocator);
+    // Arena-owned string / struct / slice result
+    const Mode = struct { mode: []const u8, blocking: bool };
+    var mode = try client.callOwned(Mode, "nvim_get_mode", .{});
+    defer mode.deinit();
 
-    if (msgpack.asString(response)) |result| {
-        std.debug.print("Neovim answered: {s}\n", .{result});
-    }
+    // Neovim extension handle (ext type 0 = Buffer)
+    const buf = try client.call(znvim.Buffer, "nvim_get_current_buf", .{});
+    try client.call(void, "nvim_buf_set_lines", .{
+        buf,
+        0,
+        -1,
+        true,
+        &[_][]const u8{"hello from znvim"},
+    });
 }
 ```
 
-Launch Neovim and point `NVIM_LISTEN_ADDRESS` at the exposed socket:
+## Architecture
 
-```sh
-nvim --headless --listen /tmp/nvim.sock &
-export NVIM_LISTEN_ADDRESS=/tmp/nvim.sock
-zig build examples
-./zig-out/bin/print_api
+```text
+src/
+├── root.zig                 # Public API exports
+├── client.zig               # Thread-safe Client (call, notify, reply, poll, handlers/queues)
+├── api.zig                  # Runtime nvim_get_api_info parser & lookup
+├── msgpack.zig              # Thin facade over zig-msgpack (ext handles, comptime marshaling)
+├── rpc/
+│   ├── message.zig          # Request, Response, Notification, Message
+│   └── codec.zig            # Zero-alloc streaming RPC encoder & validated decoder
+└── transport/
+    ├── transport.zig        # Transport vtable, TimedNet/File adapters, MemoryTransport
+    ├── unix.zig             # POSIX Unix domain sockets
+    ├── pipe_windows.zig     # Windows overlapped named pipes
+    ├── tcp.zig              # Cross-platform TCP sockets
+    ├── stdio.zig            # Process stdin/stdout transport
+    └── child.zig            # Embedded `nvim --headless --embed` subprocess
 ```
 
 ## Examples
 
+Build all examples with `zig build examples` (installed to `zig-out/bin/`):
+
 | Example | Description |
 | --- | --- |
-| `print_api.zig` | Connects and prints the first few discovered API functions. |
-| `run_command.zig` | Issues an `nvim_command` notification that writes to `:messages`. |
-| `eval_expression.zig` | Evaluates a Vimscript expression and inspects the returned payload. |
-| `buffer_lines.zig` | Reads the current buffer, replaces its content, then verifies the change. |
-| `api_lookup.zig` | Looks up metadata for a single API function by name. |
+| `simple_spawn` | Spawns embedded Neovim, inspects `ApiInfo`, runs typed `call` / `callOwned` and `Buffer` calls. |
+| `eval_expression` | Evaluates a Vimscript expression passed on the command line or default expression. |
+| `buffer_lines` | Writes and reads back lines on the current `znvim.Buffer`. |
+| `api_lookup` | Looks up signature metadata for a Neovim API function by name. |
+| `print_api` | Prints Neovim version and the first 15 discovered API functions. |
+| `run_command` | Sends an `nvim_command` notification and verifies the side effect. |
+| `event_handling` | Demonstrates live bidirectional `rpcnotify` and `rpcrequest` callbacks with Neovim. |
 
-Build all examples in one go with `zig build examples`; binaries are placed under `zig-out/bin/`.
-
-## Documentation
-
-Comprehensive documentation is available in the [`doc/`](doc/) directory:
-
-- **[Quick Start](doc/00-quick-start.md)** - Get started in 5 minutes
-- **[Connection Methods](doc/01-connections.md)** - Learn all connection options (Unix Socket, Named Pipe, TCP, ChildProcess, Stdio)
-- **[API Usage](doc/02-api-usage.md)** - Complete guide to calling Neovim APIs with examples
-- **[Event Subscription](doc/03-events.md)** - Handle buffer events, autocommands, and UI events
-- **[Advanced Usage](doc/04-advanced.md)** - Thread safety, memory management, performance optimization
-- **[Code Examples](doc/05-examples.md)** - Real-world examples (file editor, REPL, formatter, etc.)
-- **[Common Patterns](doc/06-patterns.md)** - Best practices and design patterns
-
-👉 **Start here**: [doc/README.md](doc/README.md)
-
-## MessagePack helper overview
-
-The `znvim.msgpack` namespace aims to be the only interface most users need:
-
-```zig
-const payload = try msgpack.object(allocator, .{
-    .name = "my-command",
-    .enabled = true,
-    .retries = 3,
-});
-
-defer msgpack.free(payload, allocator);
-
-const arr = try msgpack.array(allocator, &.{ payload });
-const parsed = msgpack.expectArray(arr) catch return error.NotArray;
-```
-
-Use `msgpack.encode(allocator, value)` for generic encoding of common Zig types, and the `expect*` / `as*` helpers when decoding responses.
-
-## Development
-
-Run tests:
+Run an example:
 
 ```sh
-zig build test
+zig build examples
+./zig-out/bin/simple_spawn
 ```
 
-Generate API documentation:
+To target a running Neovim socket instead of spawning an embedded instance:
 
 ```sh
+nvim --headless --listen /tmp/nvim.sock &
+NVIM_LISTEN_ADDRESS=/tmp/nvim.sock ./zig-out/bin/eval_expression "v:version"
+```
+
+## Development & Verification
+
+```sh
+# Build library and examples
+zig build
+
+# Run unit + live Neovim integration tests (skips live nvim tests if nvim is absent)
+zig build test --summary all
+
+# Check formatting
+zig fmt --check .
+
+# Build benchmark & docs
+zig build benchmark
 zig build docs
+
+# Cross-compile library, examples, and test binaries
+zig build -Dtarget=x86_64-linux-gnu
+zig build test -Dtarget=x86_64-linux-gnu
+zig build -Dtarget=aarch64-linux-gnu
+zig build test -Dtarget=aarch64-linux-gnu
+zig build -Dtarget=x86_64-windows-gnu
+zig build test -Dtarget=x86_64-windows-gnu
 ```
-
-The generated documentation will be in the `zig-out/docs/` directory. Open `zig-out/docs/index.html` in your browser.
-
-Run performance benchmarks:
-
-```sh
-zig build run-benchmark
-```
-
-To work on the documentation, keep the English `README.md` and the Chinese translation `README.zh.md` in sync.
 
 ## License
 

@@ -1,23 +1,24 @@
 # znvim
 
-轻量级的 Neovim RPC 客户端，使用 Zig 编写。znvim 通过 `nvim_get_api_info` 动态获取运行时 API，提供多种传输方式，并自带易用的 MessagePack 封装，使用者无需直接对接 `zig-msgpack`。
+基于 Zig `0.17.x` 编写的轻量级、线程安全的 Neovim MessagePack-RPC 客户端库，直接构建在 Zig 0.17 新 `std.Io` 流式接口与 [`zig-msgpack`](https://github.com/zigcc/zig-msgpack) 之上。
 
-## 特性
+## 核心特性
 
-- **运行时 API 发现**：通过 `ApiInfo`、`ApiFunction`、`ApiParameter` 等结构返回完整的 Neovim API 元数据。
-- **多种传输方式**：支持 Unix 套接字、TCP、stdio、Windows 管道以及自动拉起的 `nvim --embed` 进程。
-- **内存友好设计**：调用者掌控分配与释放时机，适合在严格内存策略下运行。
-- **MessagePack 外观层**：`znvim.msgpack` 提供 `array`、`object`、`encode` 等构造函数以及 `expect*`/`as*` 读取助手，屏蔽底层 `zig-msgpack` 细节。
-- **示例开箱即用**：`zig build examples` 一键构建所有示例程序。
+- **原生 Zig 0.17 `std.Io` 架构**：传输层直接使用 `std.Io.Reader` / `std.Io.Writer` 带缓冲流式接口，通过显式 `std.Io` 实例进行网络/进程/文件 I/O，使用 `std.Io.Mutex` 保证并发安全、`std.Io.Batch` 实现读取超时、使用 `std.process.spawn` 管理子进程。
+- **编译期 Zig ↔ MessagePack 编解码**：通过 `client.call`、`client.callAlloc` 和 `client.callOwned` 直接传入 Zig 元组参数并将返回值解码为 Zig 结构体、切片或 Neovim 扩展句柄（`Buffer`、`Window`、`Tabpage`）。
+- **基于 `zig-msgpack` 的轻量外观层**：利用 `zig-msgpack` 在 `std.Io.Writer` / `std.Io.Reader` 上零拷贝流式编解码（内置 `ParseLimits` 防护），并提供 `Bytes` 二进制包装与 `Owned(T)` 一次性释放辅助。
+- **双向 RPC 支持**：支持通过同步回调或有界 FIFO 队列（`popNotification` / `popRequest`）处理 Neovim 发来的 notification 与 `rpcrequest` 请求。
+- **跨平台传输层**：支持 POSIX Unix Socket、Windows 命名管道（Named Pipe）、TCP、stdio、自动拉起 `nvim --headless --embed` 子进程以及自定义/内存传输。
+- **运行时 API 元数据发现**：连接时自动解析 `nvim_get_api_info` 返回的 `ApiInfo`、`ApiVersion`、`ApiFunction`、`ApiUiEvent` 和 `ApiType`。
 
 ## 环境要求
 
-- Zig 0.15.x
-- 已启用 `--embed` 支持的 Neovim（官方构建默认包含）
+- Zig `0.17.x`（`minimum_zig_version = "0.17.0"`）
+- 支持 `--embed` 的 Neovim（用于实时连接与集成测试）
 
 ## 安装
 
-使用 `zig fetch` 将依赖加入项目：
+使用 `zig fetch` 添加依赖：
 
 ```sh
 zig fetch --save https://github.com/jinzhongjia/znvim/archive/main.tar.gz
@@ -30,9 +31,7 @@ const znvim_dep = b.dependency("znvim", .{
     .target = target,
     .optimize = optimize,
 });
-const znvim = znvim_dep.module("znvim");
-
-exe.root_module.addImport("znvim", znvim);
+exe.root_module.addImport("znvim", znvim_dep.module("znvim"));
 ```
 
 ## 快速上手
@@ -40,116 +39,110 @@ exe.root_module.addImport("znvim", znvim);
 ```zig
 const std = @import("std");
 const znvim = @import("znvim");
-const msgpack = znvim.msgpack;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer switch (gpa.deinit()) {
-        .ok => {},
-        .leak => std.debug.print("warning: leaked allocations\n", .{}),
-    };
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    const address = std.process.getEnvVarOwned(allocator, "NVIM_LISTEN_ADDRESS") catch {
-        std.debug.print("请先设置 NVIM_LISTEN_ADDRESS 环境变量。\n", .{});
-        return error.MissingAddress;
-    };
-    defer allocator.free(address);
-
-    var client = try znvim.Client.init(allocator, .{ .socket_path = address });
+    var client = try znvim.Client.connect(allocator, io, .{
+        .transport = .{ .child = .{ .extra_args = &.{"--clean"} } },
+        .timeout_ms = 5000,
+    });
     defer client.deinit();
-    try client.connect();
 
-    const expr = try msgpack.string(allocator, "join(['zig', 'nvim'], '-')");
-    defer msgpack.free(expr, allocator);
+    // 基础类型无需额外释放
+    const sum = try client.call(i64, "nvim_eval", .{"10 + 20"});
+    std.debug.assert(sum == 30);
 
-    const params = [_]msgpack.Value{expr};
-    const response = try client.request("vim_eval", &params);
-    defer msgpack.free(response, allocator);
+    // 含动态切片的结果使用 callOwned 一次性释放
+    const Mode = struct { mode: []const u8, blocking: bool };
+    var mode = try client.callOwned(Mode, "nvim_get_mode", .{});
+    defer mode.deinit();
 
-    if (msgpack.asString(response)) |result| {
-        std.debug.print("Neovim 返回: {s}\n", .{result});
-    }
+    // Neovim 扩展句柄（ext type 0 = Buffer）
+    const buf = try client.call(znvim.Buffer, "nvim_get_current_buf", .{});
+    try client.call(void, "nvim_buf_set_lines", .{
+        buf,
+        0,
+        -1,
+        true,
+        &[_][]const u8{"hello from znvim"},
+    });
 }
 ```
 
-在终端启动 Neovim 并导出套接字地址：
+## 目录结构
 
-```sh
-nvim --headless --listen /tmp/nvim.sock &
-export NVIM_LISTEN_ADDRESS=/tmp/nvim.sock
-zig build examples
-./zig-out/bin/print_api
+```text
+src/
+├── root.zig                 # 公共 API 导出
+├── client.zig               # 线程安全客户端（call、notify、reply、poll、回调与队列）
+├── api.zig                  # 运行时 nvim_get_api_info 元数据解析与查询
+├── msgpack.zig              # zig-msgpack 薄封装（ext 句柄、comptime 类型转换）
+├── rpc/
+│   ├── message.zig          # Request、Response、Notification、Message 类型
+│   └── codec.zig            # 零分配流式 RPC 编码器与校验解码器
+└── transport/
+    ├── transport.zig        # Transport 虚表、TimedNet/File 适配器、MemoryTransport
+    ├── unix.zig             # POSIX Unix 域套接字
+    ├── pipe_windows.zig     # Windows 重叠 I/O 命名管道
+    ├── tcp.zig              # 跨平台 TCP 传输
+    ├── stdio.zig            # 标准输入/输出传输
+    └── child.zig            # `nvim --headless --embed` 子进程传输
 ```
 
 ## 示例
 
+使用 `zig build examples` 一键构建所有示例（产物位于 `zig-out/bin/`）：
+
 | 示例 | 说明 |
 | --- | --- |
-| `print_api.zig` | 连接后打印前几个可用的 API 函数。 |
-| `run_command.zig` | 发送 `nvim_command` 通知，在 `:messages` 中查看输出。 |
-| `eval_expression.zig` | 执行 Vimscript 表达式并读取返回值。 |
-| `buffer_lines.zig` | 读取当前缓冲区、替换内容并再次验证。 |
-| `api_lookup.zig` | 根据名称查询单个 API 函数的元数据。 |
+| `simple_spawn` | 自动拉起嵌入式 Neovim，查询 `ApiInfo`，演示 `call` / `callOwned` 与 `Buffer`。 |
+| `eval_expression` | 执行命令行传入（或默认）的 Vimscript 表达式。 |
+| `buffer_lines` | 使用 `znvim.Buffer` 和 `callAlloc` 写入并回读当前缓冲区内容。 |
+| `api_lookup` | 通过 `findApiFunction` 查询指定 Neovim API 函数的参数与返回值签名。 |
+| `print_api` | 打印 Neovim 版本及前 15 个 API 函数。 |
+| `run_command` | 发送 `nvim_command` 通知并验证执行效果。 |
+| `event_handling` | 演示与 Neovim 的双向 `rpcnotify` / `rpcrequest` 回调交互。 |
 
-执行 `zig build examples` 后可在 `zig-out/bin/` 目录中找到全部示例可执行文件。
-
-## 文档
-
-完整的英文文档位于 [`doc/`](doc/) 目录：
-
-- **[快速开始](doc/00-quick-start.md)** - 5 分钟快速入门
-- **[连接方式](doc/01-connections.md)** - 学习所有连接选项（Unix Socket、Named Pipe、TCP、ChildProcess、Stdio）
-- **[API 使用](doc/02-api-usage.md)** - 完整的 Neovim API 调用指南和示例
-- **[事件订阅](doc/03-events.md)** - 处理缓冲区事件、autocommand 和 UI 事件
-- **[高级用法](doc/04-advanced.md)** - 线程安全、内存管理、性能优化
-- **[代码示例](doc/05-examples.md)** - 真实世界的示例（文件编辑器、REPL、格式化工具等）
-- **[常用模式](doc/06-patterns.md)** - 最佳实践和设计模式
-
-👉 **从这里开始**: [doc/README.md](doc/README.md)
-
-## MessagePack 辅助层概览
-
-`znvim.msgpack` 是与 MessagePack 交互的统一入口：
-
-```zig
-const payload = try msgpack.object(allocator, .{
-    .name = "my-command",
-    .enabled = true,
-    .retries = 3,
-});
-
-defer msgpack.free(payload, allocator);
-
-const arr = try msgpack.array(allocator, &.{ payload });
-const parsed = msgpack.expectArray(arr) catch return error.NotArray;
-```
-
-使用 `msgpack.encode` 可泛化编码常见 Zig 类型，`expect*` / `as*` 帮助在解码时安全地获取数据。
-
-## 开发
-
-运行测试：
+运行示例：
 
 ```sh
-zig build test
+zig build examples
+./zig-out/bin/simple_spawn
 ```
 
-生成 API 文档：
+也可以设置 `NVIM_LISTEN_ADDRESS` 连接到已启动的 Neovim 实例：
 
 ```sh
+nvim --headless --listen /tmp/nvim.sock &
+NVIM_LISTEN_ADDRESS=/tmp/nvim.sock ./zig-out/bin/eval_expression "v:version"
+```
+
+## 开发与验证
+
+```sh
+# 构建库与示例
+zig build
+
+# 运行单元测试及 Neovim 集成测试（若系统无 nvim 则自动跳过集成测试）
+zig build test --summary all
+
+# 检查代码格式
+zig fmt --check .
+
+# 构建基准测试与文档
+zig build benchmark
 zig build docs
+
+# 交叉编译库、示例与测试二进制
+zig build -Dtarget=x86_64-linux-gnu
+zig build test -Dtarget=x86_64-linux-gnu
+zig build -Dtarget=aarch64-linux-gnu
+zig build test -Dtarget=aarch64-linux-gnu
+zig build -Dtarget=x86_64-windows-gnu
+zig build test -Dtarget=x86_64-windows-gnu
 ```
-
-生成的文档将位于 `zig-out/docs/` 目录，用浏览器打开 `zig-out/docs/index.html` 即可查看。
-
-运行性能基准测试：
-
-```sh
-zig build run-benchmark
-```
-
-维护文档时请同步更新英文版 `README.md` 与中文版 `README.zh.md`。
 
 ## 许可证
 
