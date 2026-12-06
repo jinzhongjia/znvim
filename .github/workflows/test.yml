@@ -5,37 +5,23 @@ run-name: "Test 🧪 [${{ github.event_name == 'pull_request' && format('PR #{0}
 on:
     push:
         branches:
-            - "*"
+            - main
         paths:
             - "**.zig"
             - "build.zig.zon"
             - ".github/workflows/test.yml"
-            - ".github/workflows/format-check.yml"
     pull_request:
         branches:
-            - "*"
+            - main
         paths:
             - "**.zig"
             - "build.zig.zon"
             - ".github/workflows/test.yml"
-            - ".github/workflows/format-check.yml"
-    schedule:
-        - cron: "0 2 * * *"
     workflow_dispatch:
-    workflow_run:
-        workflows: ["Format Check"]
-        types:
-            - completed
 
 jobs:
     test:
         name: "Test on ${{ matrix.os }} (Zig ${{ matrix.version }})"
-        if: |
-            (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
-            github.event_name == 'schedule' ||
-            github.event_name == 'workflow_dispatch' ||
-            github.event_name == 'push' ||
-            github.event_name == 'pull_request'
         runs-on: ${{ matrix.os }}
         strategy:
             matrix:
@@ -43,6 +29,8 @@ jobs:
                 version: ["0.17.1"]
             fail-fast: false
         steps:
+            - uses: actions/checkout@v4
+
             - name: Install Neovim
               uses: jinzhongjia/neovim-action@v1.0.2
               with:
@@ -53,9 +41,10 @@ jobs:
               with:
                   version: ${{ matrix.version }}
 
-            - uses: actions/checkout@v4
-              with:
-                  fetch-depth: 0
+            - name: Verify toolchain
+              run: |
+                  zig version
+                  nvim --version
 
             - name: Build and test with Zig
               run: zig build test --summary all

@@ -8,12 +8,14 @@ on:
             - "*"
         paths:
             - "**.zig"
+            - "build.zig.zon"
             - ".github/workflows/format-check.yml"
     pull_request:
         branches:
             - "*"
         paths:
             - "**.zig"
+            - "build.zig.zon"
             - ".github/workflows/format-check.yml"
     workflow_dispatch:
 
@@ -30,4 +32,4 @@ jobs:
             - uses: actions/checkout@v4
 
             - name: Check Zig code formatting
-              run: zig fmt --check .
+              run: zig fmt --check src examples benchmark build.zig build.zig.zon

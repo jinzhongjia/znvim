@@ -129,7 +129,7 @@ zig build
 zig build test --summary all
 
 # 检查代码格式
-zig fmt --check .
+zig fmt --check src examples benchmark build.zig build.zig.zon
 
 # 构建基准测试与文档
 zig build benchmark
