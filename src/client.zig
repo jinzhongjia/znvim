@@ -1,845 +1,907 @@
+//! Thread-safe Neovim MessagePack-RPC client over `std.Io`.
+
 const std = @import("std");
-const msgpack = @import("msgpack");
-const transport = @import("transport/mod.zig");
-const connection = @import("connection.zig");
-const protocol = @import("protocol/msgpack_rpc.zig");
-const payload_utils = @import("protocol/payload_utils.zig");
 const builtin = @import("builtin");
+const msgpack = @import("msgpack.zig");
+const rpc_msg = @import("rpc/message.zig");
+const rpc_codec = @import("rpc/codec.zig");
+const rpc = struct {
+    pub const Request = rpc_msg.Request;
+    pub const Response = rpc_msg.Response;
+    pub const Notification = rpc_msg.Notification;
+    pub const Message = rpc_msg.Message;
+    pub const default_limits = rpc_codec.default_limits;
+    pub const EncodeRpcError = rpc_codec.EncodeRpcError;
+    pub const DecodeRpcError = rpc_codec.DecodeRpcError;
+    pub const encodeRequest = rpc_codec.encodeRequest;
+    pub const encodeResponse = rpc_codec.encodeResponse;
+    pub const encodeNotification = rpc_codec.encodeNotification;
+    pub const decodeMessage = rpc_codec.decodeMessage;
+};
+const transport_mod = @import("transport/transport.zig");
+const api = @import("api.zig");
 
-/// Keeps track of which concrete transport is currently backing the client.
-const TransportKind = enum { none, unix_socket, named_pipe, tcp_socket, stdio, child_process };
-const ApiParseError = error{ InvalidFormat, MissingField, OutOfMemory };
+const Transport = transport_mod.Transport;
+const TransportError = transport_mod.TransportError;
 
-/// Represents a single parameter entry exposed by the Neovim API.
-pub const ApiParameter = struct {
-    type_name: []const u8,
-    name: []const u8,
+/// Configuration selecting which transport backend `Client.connect` opens.
+pub const TransportConfig = union(enum) {
+    /// POSIX Unix domain socket path.
+    unix: []const u8,
+    /// Windows named pipe path (e.g. `\\.\pipe\nvim-...`).
+    named_pipe: []const u8,
+    /// TCP host and port.
+    tcp: struct {
+        host: []const u8,
+        port: u16,
+    },
+    /// Process standard input/output streams.
+    stdio: void,
+    /// Auto-spawned embedded Neovim subprocess (`nvim --headless --embed`).
+    child: transport_mod.child.ChildOptions,
+    /// Platform-native local socket path (Windows named pipe on Windows, Unix socket on POSIX).
+    socket: []const u8,
+    /// Caller-provided custom `Transport` (ownership transfers to `Client`).
+    custom: Transport,
 };
 
-/// Metadata describing a callable function exposed by Neovim.
-pub const ApiFunction = struct {
-    name: []const u8,
-    since: u32,
-    method: bool,
-    return_type: []const u8,
-    parameters: []const ApiParameter,
+/// Options passed to `Client.connect`.
+pub const ClientOptions = struct {
+    transport: TransportConfig = .{ .child = .{} },
+    /// Default per-request read timeout in milliseconds (`0` disables timeout).
+    timeout_ms: u32 = 5000,
+    /// Skip calling `nvim_get_api_info` automatically on connect.
+    skip_api_info: bool = false,
+    /// Safety limits applied while decoding incoming MessagePack frames.
+    parse_limits: msgpack.ParseLimits = rpc.default_limits,
+    /// Maximum buffered notifications/requests when no handler callback is installed.
+    max_queue_len: usize = 256,
 };
 
-/// Captures the semantic version information returned by Neovim.
-pub const ApiVersion = struct {
-    major: i64,
-    minor: i64,
-    patch: i64,
-    api_level: i64,
-    api_compatible: i64,
-    api_prerelease: bool,
-    prerelease: bool,
-    build: ?[]const u8,
-};
-
-/// Aggregated API metadata fetched from Neovim at startup.
-pub const ApiInfo = struct {
-    channel_id: i64,
-    version: ApiVersion,
-    functions: []const ApiFunction,
-
-    pub fn findFunction(self: ApiInfo, name: []const u8) ?*const ApiFunction {
-        for (self.functions, 0..) |_, idx| {
-            if (std.mem.eql(u8, self.functions[idx].name, name)) {
-                return &self.functions[idx];
-            }
-        }
-        return null;
-    }
-};
-
-pub const ClientInitError = std.mem.Allocator.Error || error{UnsupportedTransport};
-
-pub const ClientError = ClientInitError || transport.Transport.ReadError || transport.Transport.WriteError || protocol.EncodeError || protocol.DecodeError || error{
-    TransportNotInitialized,
-    AlreadyConnected,
-    NotConnected,
-    Unimplemented,
-    ConnectionClosed,
-    UnexpectedMessage,
-    NvimError,
-    OutOfMemory,
-    Timeout,
-};
-
-const WindowsState = if (builtin.os.tag == .windows)
-    struct { pipe: ?*transport.WindowsPipe = null }
-else
-    struct {};
-
-/// Event handler callback type for notifications.
+/// Callback invoked synchronously for incoming RPC notifications.
 ///
-/// IMPORTANT: The `params` payload is only valid for the duration of the handler call.
-/// If you need to store the payload for later use, you MUST clone it using your own allocator.
-/// The payload will be freed immediately after the handler returns, and using it after that
-/// will result in use-after-free errors.
-///
-/// Example of safe usage:
-/// ```zig
-/// fn myHandler(method: []const u8, params: msgpack.Payload, userdata: ?*anyopaque) void {
-///     const allocator = @as(*std.mem.Allocator, @ptrCast(@alignCast(userdata.?))).*;
-///
-///     // If you need to store params, clone it:
-///     const cloned = payload_utils.clone(allocator, params) catch return;
-///     // Now you can safely store `cloned` and use it later
-///     // Remember to free it when done: msgpack.free(cloned, allocator);
-/// }
-/// ```
-pub const EventHandler = *const fn (
+/// The handler runs while the client mutex is held; `method` and `params` are
+/// only valid for the duration of the callback.
+pub const NotificationHandler = *const fn (
     method: []const u8,
-    params: msgpack.Payload,
+    params: []const msgpack.Payload,
     userdata: ?*anyopaque,
 ) void;
 
-/// High-level Neovim RPC client that wraps transports, requests, and API metadata.
+/// Result returned by a `RequestHandler` for an incoming RPC request.
+pub const RequestResult = union(enum) {
+    ok: msgpack.Payload,
+    err: msgpack.Payload,
+};
+
+/// Callback invoked synchronously for incoming RPC requests from Neovim.
+///
+/// Any payloads allocated using `allocator` are freed automatically once the
+/// RPC response is flushed. The handler runs while the client mutex is held.
+pub const RequestHandler = *const fn (
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    params: []const msgpack.Payload,
+    userdata: ?*anyopaque,
+) RequestResult;
+
+/// Errors returned by `Client` operations.
+pub const ClientError = std.mem.Allocator.Error ||
+    TransportError ||
+    msgpack.EncodeError ||
+    msgpack.DecodeError ||
+    rpc.EncodeRpcError ||
+    rpc.DecodeRpcError ||
+    api.ParseError ||
+    error{
+        NotConnected,
+        NvimError,
+        UnexpectedResponse,
+        HostLookupFailed,
+        AccessDenied,
+        FileNotFound,
+        NameTooLong,
+    };
+
+/// Thread-safe Neovim MessagePack-RPC client.
 pub const Client = struct {
     allocator: std.mem.Allocator,
-    options: connection.ConnectionOptions,
-    transport_kind: TransportKind = .none,
-    transport_unix: ?*transport.UnixSocket = null,
-    transport_tcp: ?*transport.TcpSocket = null,
-    transport_stdio: ?*transport.Stdio = null,
-    transport_child: ?*transport.ChildProcess = null,
-    transport: transport.Transport = undefined,
-    connected: bool = false,
+    io: std.Io,
+    transport: Transport,
+    connected: bool,
     next_msgid: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    read_buffer: std.ArrayListUnmanaged(u8) = .{},
+    timeout_ms: u32,
+    parse_limits: msgpack.ParseLimits,
+    max_queue_len: usize,
+    mutex: std.Io.Mutex = .init,
     api_arena: std.heap.ArenaAllocator,
-    api_info: ?ApiInfo = null,
-    windows: WindowsState = .{},
-    // Mutex to protect concurrent request/response handling
-    mutex: std.Thread.Mutex = .{},
-    // Event handling
-    event_handler: ?EventHandler = null,
-    event_userdata: ?*anyopaque = null,
+    api_info: ?api.ApiInfo = null,
+    scratch_arena: std.heap.ArenaAllocator,
+    pending_notifications: std.Deque(rpc.Notification) = .empty,
+    pending_requests: std.Deque(rpc.Request) = .empty,
+    notification_handler: ?NotificationHandler = null,
+    notification_userdata: ?*anyopaque = null,
+    request_handler: ?RequestHandler = null,
+    request_userdata: ?*anyopaque = null,
+    last_nvim_error: ?[]u8 = null,
 
-    /// Prepares a client with the requested connection options but does not open the transport yet.
-    pub fn init(allocator: std.mem.Allocator, options: connection.ConnectionOptions) ClientInitError!Client {
-        var client = Client{
+    /// Connects to Neovim according to `options` and fetches API metadata unless
+    /// `options.skip_api_info` is `true`.
+    pub fn connect(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        options: ClientOptions,
+    ) !Client {
+        const tr = try createTransport(allocator, io, options);
+        var client: Client = .{
             .allocator = allocator,
-            .options = options,
-            .api_arena = std.heap.ArenaAllocator.init(allocator),
+            .io = io,
+            .transport = tr,
+            .connected = true,
+            .timeout_ms = options.timeout_ms,
+            .parse_limits = options.parse_limits,
+            .max_queue_len = options.max_queue_len,
+            .api_arena = .init(allocator),
+            .scratch_arena = .init(allocator),
         };
+        errdefer client.deinit();
 
-        try client.setupTransport();
+        if (!options.skip_api_info) {
+            try client.refreshApiInfo();
+        }
         return client;
     }
 
-    /// Lazily instantiates the transport implementation that matches the supplied options.
-    fn setupTransport(self: *Client) ClientInitError!void {
-        if (self.transport_kind != .none) {
-            return;
-        }
-
-        if (self.options.spawn_process) {
-            const child_ptr = try self.allocator.create(transport.ChildProcess);
-            errdefer self.allocator.destroy(child_ptr);
-            child_ptr.* = try transport.ChildProcess.init(self.allocator, self.options);
-            self.transport = transport.Transport.init(child_ptr, &transport.ChildProcess.vtable);
-            self.transport_child = child_ptr;
-            self.transport_kind = .child_process;
-            return;
-        }
-
-        if (self.options.use_stdio) {
-            const stdio_ptr = try self.allocator.create(transport.Stdio);
-            errdefer self.allocator.destroy(stdio_ptr);
-            stdio_ptr.* = transport.Stdio.init();
-            self.transport = transport.Transport.init(stdio_ptr, &transport.Stdio.vtable);
-            self.transport_stdio = stdio_ptr;
-            self.transport_kind = .stdio;
-            return;
-        }
-
-        if (self.options.tcp_address) |host| {
-            const port = self.options.tcp_port orelse return error.UnsupportedTransport;
-            const tcp_ptr = try self.allocator.create(transport.TcpSocket);
-            errdefer self.allocator.destroy(tcp_ptr);
-            tcp_ptr.* = try transport.TcpSocket.init(self.allocator, host, port);
-            self.transport = transport.Transport.init(tcp_ptr, &transport.TcpSocket.vtable);
-            self.transport_tcp = tcp_ptr;
-            self.transport_kind = .tcp_socket;
-            return;
-        }
-
-        if (self.options.socket_path) |path| {
-            if (builtin.os.tag == .windows) {
-                const pipe_ptr = try self.allocator.create(transport.WindowsPipe);
-                errdefer self.allocator.destroy(pipe_ptr);
-
-                pipe_ptr.* = transport.WindowsPipe.init(self.allocator, self.options.timeout_ms);
-                self.transport = transport.Transport.init(pipe_ptr, &transport.WindowsPipe.vtable);
-                self.transport_kind = .named_pipe;
-                self.windows.pipe = pipe_ptr;
-                return;
-            } else {
-                _ = path;
-                const unix_ptr = try self.allocator.create(transport.UnixSocket);
-                errdefer self.allocator.destroy(unix_ptr);
-
-                unix_ptr.* = transport.UnixSocket.init(self.allocator);
-                self.transport = transport.Transport.init(unix_ptr, &transport.UnixSocket.vtable);
-                self.transport_unix = unix_ptr;
-                self.transport_kind = .unix_socket;
-                return;
-            }
-        }
-
-        return error.UnsupportedTransport;
+    /// Closes the underlying transport without freeing queued messages or metadata.
+    pub fn close(self: *Client) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.closeLocked();
     }
 
+    fn closeLocked(self: *Client) void {
+        if (self.connected) {
+            self.transport.close(self.io);
+            self.connected = false;
+        }
+    }
+
+    /// Closes the transport (if open) and frees all memory owned by the client.
     pub fn deinit(self: *Client) void {
-        self.disconnect();
-        self.api_arena.deinit();
-        self.read_buffer.deinit(self.allocator);
-        switch (self.transport_kind) {
-            .unix_socket => if (self.transport_unix) |unix_ptr| {
-                unix_ptr.deinit();
-                self.allocator.destroy(unix_ptr);
-            },
-            .named_pipe => if (builtin.os.tag == .windows) {
-                if (self.windows.pipe) |pipe_ptr| {
-                    pipe_ptr.deinit();
-                    self.allocator.destroy(pipe_ptr);
-                }
-            },
-            .tcp_socket => if (self.transport_tcp) |tcp_ptr| {
-                tcp_ptr.deinit();
-                self.allocator.destroy(tcp_ptr);
-            },
-            .stdio => if (self.transport_stdio) |stdio_ptr| {
-                stdio_ptr.deinit();
-                self.allocator.destroy(stdio_ptr);
-            },
-            .child_process => if (self.transport_child) |child_ptr| {
-                child_ptr.deinit();
-                self.allocator.destroy(child_ptr);
-            },
-            .none => {},
-        }
-        self.transport_unix = null;
-        self.transport_tcp = null;
-        self.transport_stdio = null;
-        self.transport_child = null;
-        if (builtin.os.tag == .windows) {
-            self.windows.pipe = null;
-        }
-        self.transport_kind = .none;
-    }
-
-    /// Connects the prepared transport and eagerly fetches API metadata unless disabled.
-    pub fn connect(self: *Client) ClientError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        if (self.connected) return error.AlreadyConnected;
-        switch (self.transport_kind) {
-            .unix_socket => {
-                const path = self.options.socket_path orelse return error.TransportNotInitialized;
-                (&self.transport).connect(path) catch |err| switch (err) {
-                    error.Timeout => return error.Timeout,
-                    else => return error.TransportNotInitialized,
-                };
-            },
-            .named_pipe => {
-                const path = self.options.socket_path orelse return error.TransportNotInitialized;
-                (&self.transport).connect(path) catch return error.TransportNotInitialized;
-            },
-            .tcp_socket => {
-                (&self.transport).connect("") catch return error.TransportNotInitialized;
-            },
-            .stdio => {
-                (&self.transport).connect("") catch return error.TransportNotInitialized;
-            },
-            .child_process => {
-                (&self.transport).connect(self.options.nvim_path) catch return error.TransportNotInitialized;
-            },
-            .none => return error.TransportNotInitialized,
-        }
-        self.connected = true;
-        self.read_buffer.clearRetainingCapacity();
-
-        if (!self.options.skip_api_info) {
-            try self.refreshApiInfo();
-        }
-    }
-
-    pub fn disconnect(self: *Client) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        if (!self.connected) return;
-        switch (self.transport_kind) {
-            .unix_socket => (&self.transport).disconnect(),
-            .named_pipe => (&self.transport).disconnect(),
-            .tcp_socket => (&self.transport).disconnect(),
-            .stdio => (&self.transport).disconnect(),
-            .child_process => (&self.transport).disconnect(),
-            .none => {},
-        }
+        self.transport.deinit(self.allocator, self.io);
         self.connected = false;
-        self.read_buffer.clearRetainingCapacity();
-        _ = self.api_arena.reset(.free_all);
-        self.api_info = null;
+
+        while (self.pending_notifications.popFront()) |n| {
+            n.deinit(self.allocator);
+        }
+        self.pending_notifications.deinit(self.allocator);
+
+        while (self.pending_requests.popFront()) |r| {
+            r.deinit(self.allocator);
+        }
+        self.pending_requests.deinit(self.allocator);
+
+        if (self.last_nvim_error) |msg| {
+            self.allocator.free(msg);
+            self.last_nvim_error = null;
+        }
+
+        self.api_arena.deinit();
+        self.scratch_arena.deinit();
     }
 
-    pub fn isConnected(self: *const Client) bool {
-        if (!self.connected) return false;
-
-        return switch (self.transport_kind) {
-            .unix_socket => (&self.transport).isConnected(),
-            .named_pipe => (&self.transport).isConnected(),
-            .tcp_socket => (&self.transport).isConnected(),
-            .stdio => (&self.transport).isConnected(),
-            .child_process => (&self.transport).isConnected(),
-            .none => false,
-        };
+    /// Returns whether the client believes the transport is open.
+    pub fn isConnected(self: *Client) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.connected and self.transport.isOpen();
     }
 
-    pub fn getApiInfo(self: *const Client) ?ApiInfo {
+    /// Updates the default read timeout (in milliseconds) for future requests.
+    pub fn setTimeoutMs(self: *Client, timeout_ms: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.timeout_ms = timeout_ms;
+    }
+
+    /// Installs or clears the synchronous notification handler callback.
+    pub fn setNotificationHandler(
+        self: *Client,
+        handler: ?NotificationHandler,
+        userdata: ?*anyopaque,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.notification_handler = handler;
+        self.notification_userdata = userdata;
+    }
+
+    /// Installs or clears the synchronous incoming-request handler callback.
+    pub fn setRequestHandler(
+        self: *Client,
+        handler: ?RequestHandler,
+        userdata: ?*anyopaque,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.request_handler = handler;
+        self.request_userdata = userdata;
+    }
+
+    /// Returns cached API metadata, if loaded.
+    pub fn getApiInfo(self: *const Client) ?api.ApiInfo {
         return self.api_info;
     }
 
-    pub fn findApiFunction(self: *const Client, name: []const u8) ?*const ApiFunction {
+    /// Looks up metadata for a Neovim API function by name.
+    pub fn findApiFunction(self: *const Client, name: []const u8) ?*const api.ApiFunction {
         const info = self.api_info orelse return null;
         return info.findFunction(name);
     }
 
+    /// Returns the error message from the most recent `error.NvimError`, if any.
+    pub fn lastErrorMessage(self: *const Client) ?[]const u8 {
+        return self.last_nvim_error;
+    }
+
+    /// Fetches `nvim_get_api_info` and updates cached `api_info`.
     pub fn refreshApiInfo(self: *Client) ClientError!void {
-        // Use internal locked version to avoid deadlock (connect already holds lock)
-        const response = try self.requestLocked("nvim_get_api_info", &.{});
-        defer response.free(self.allocator);
-        self.loadApiInfo(response) catch |err| switch (err) {
-            ApiParseError.OutOfMemory => return error.OutOfMemory,
-            else => return error.NvimError,
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.refreshApiInfoLocked();
+    }
+
+    fn refreshApiInfoLocked(self: *Client) ClientError!void {
+        const resp = try self.requestLocked(self.allocator, "nvim_get_api_info", &.{}, self.timeout_ms);
+        defer resp.free(self.allocator);
+
+        _ = self.api_arena.reset(.free_all);
+        self.api_info = try api.parseApiInfo(self.api_arena.allocator(), resp);
+    }
+
+    /// Sends a typed RPC request and decodes the response as `T`.
+    /// Any dynamic memory inside `T` is allocated with `self.allocator` and may
+    /// be freed with `msgpack.freeDecoded(T, client.allocator, value)`.
+    pub fn call(
+        self: *Client,
+        comptime T: type,
+        method: []const u8,
+        args: anytype,
+    ) ClientError!T {
+        return self.callAlloc(T, self.allocator, method, args);
+    }
+
+    /// Sends a typed RPC request and decodes the response into `allocator`.
+    pub fn callAlloc(
+        self: *Client,
+        comptime T: type,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        args: anytype,
+    ) ClientError!T {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.callLocked(T, allocator, method, args, self.timeout_ms);
+    }
+
+    /// Sends a typed RPC request with an explicit timeout (ms), decoding into `allocator`.
+    pub fn callWithTimeout(
+        self: *Client,
+        comptime T: type,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        args: anytype,
+        timeout_ms: u32,
+    ) ClientError!T {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.callLocked(T, allocator, method, args, timeout_ms);
+    }
+
+    /// Sends a typed RPC request and returns an `Owned(T)` whose `deinit()`
+    /// frees all decoded allocations in one shot.
+    pub fn callOwned(
+        self: *Client,
+        comptime T: type,
+        method: []const u8,
+        args: anytype,
+    ) ClientError!msgpack.Owned(T) {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const val = try self.callAlloc(T, arena.allocator(), method, args);
+        return .{
+            .arena = arena,
+            .value = val,
         };
     }
 
-    pub fn request(self: *Client, method: []const u8, params: []const msgpack.Payload) ClientError!msgpack.Payload {
-        // Lock to ensure thread-safe request/response handling
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn callLocked(
+        self: *Client,
+        comptime T: type,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        args: anytype,
+        timeout_ms: u32,
+    ) ClientError!T {
+        defer _ = self.scratch_arena.reset(.retain_capacity);
+        const params = try encodeArgsSlice(self.scratch_arena.allocator(), args);
 
-        return self.requestLocked(method, params);
+        const raw_result = try self.requestLocked(self.allocator, method, params, timeout_ms);
+        defer raw_result.free(self.allocator);
+
+        return try msgpack.fromPayload(T, allocator, raw_result);
     }
 
-    /// Internal request implementation without locking (assumes caller holds lock)
-    fn requestLocked(self: *Client, method: []const u8, params: []const msgpack.Payload) ClientError!msgpack.Payload {
-        if (!self.connected) return error.NotConnected;
+    /// Sends an untyped RPC request with raw `Payload` parameters and returns
+    /// the raw response `Payload` owned by `allocator`.
+    pub fn request(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        params: []const msgpack.Payload,
+    ) ClientError!msgpack.Payload {
+        return self.requestWithTimeout(allocator, method, params, self.timeout_ms);
+    }
 
-        const msgid = self.nextMessageId();
+    /// Sends an untyped RPC request with an explicit timeout (ms).
+    pub fn requestWithTimeout(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        params: []const msgpack.Payload,
+        timeout_ms: u32,
+    ) ClientError!msgpack.Payload {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.requestLocked(allocator, method, params, timeout_ms);
+    }
 
-        // Clone the payloads so the caller keeps ownership of its arguments.
-        var params_payload = try msgpack.Payload.arrPayload(params.len, self.allocator);
-        defer params_payload.free(self.allocator);
-        for (params, 0..) |param, index| {
-            params_payload.arr[index] = try payload_utils.clonePayload(self.allocator, param);
-        }
+    fn requestLocked(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        params: []const msgpack.Payload,
+        timeout_ms: u32,
+    ) ClientError!msgpack.Payload {
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        const request_msg = protocol.message.Request{
-            .msgid = msgid,
-            .method = method,
-            .params = params_payload,
+        const msgid = self.next_msgid.fetchAdd(1, .monotonic);
+        const writer = self.transport.writer();
+        rpc.encodeRequest(writer, msgid, method, params) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
         };
 
-        const encoded = try protocol.encodeRequest(self.allocator, request_msg);
-        defer self.allocator.free(encoded);
-
-        try (&self.transport).write(encoded);
-
-        return self.awaitResponse(msgid);
+        return self.awaitResponseLocked(allocator, msgid, timeout_ms);
     }
 
-    pub fn notify(self: *Client, method: []const u8, params: []const msgpack.Payload) ClientError!void {
-        // Lock to ensure thread-safe notification handling
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    /// Sends a typed RPC notification (fire-and-forget, does not wait for a reply).
+    pub fn notify(self: *Client, method: []const u8, args: anytype) ClientError!void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        if (!self.connected) return error.NotConnected;
+        defer _ = self.scratch_arena.reset(.retain_capacity);
+        const params = try encodeArgsSlice(self.scratch_arena.allocator(), args);
 
-        // Notifications also duplicate params for the same ownership reason as requests.
-        var params_payload = try msgpack.Payload.arrPayload(params.len, self.allocator);
-        defer params_payload.free(self.allocator);
-        for (params, 0..) |param, index| {
-            params_payload.arr[index] = try payload_utils.clonePayload(self.allocator, param);
-        }
-
-        const notification = protocol.message.Notification{
-            .method = method,
-            .params = params_payload,
+        const writer = self.transport.writer();
+        rpc.encodeNotification(writer, method, params) catch |err| {
+            return self.handleWriteFailureLocked(err);
         };
-
-        const encoded = try protocol.encodeNotification(self.allocator, notification);
-        defer self.allocator.free(encoded);
-
-        try (&self.transport).write(encoded);
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
     }
 
-    /// Set event handler for receiving notifications from Neovim.
-    /// The handler will be called for each notification received.
-    /// Pass null to remove the handler.
-    pub fn setEventHandler(self: *Client, handler: ?EventHandler, userdata: ?*anyopaque) void {
-        self.event_handler = handler;
-        self.event_userdata = userdata;
+    /// Sends an untyped RPC notification with raw `Payload` parameters.
+    pub fn notifyRaw(self: *Client, method: []const u8, params: []const msgpack.Payload) ClientError!void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
+
+        const writer = self.transport.writer();
+        rpc.encodeNotification(writer, method, params) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
     }
 
-    pub fn nextMessageId(self: *Client) u32 {
-        return self.next_msgid.fetchAdd(1, .monotonic);
+    /// Sends a successful typed response to an incoming Neovim request (`msgid`).
+    pub fn reply(self: *Client, msgid: u32, result: anytype) ClientError!void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        defer _ = self.scratch_arena.reset(.retain_capacity);
+        const payload = try msgpack.toPayload(self.scratch_arena.allocator(), result);
+        return self.respondLocked(msgid, msgpack.nil(), payload);
     }
 
-    /// Reads from the transport until the matching response arrives or the connection closes.
-    fn awaitResponse(self: *Client, msgid: u32) ClientError!msgpack.Payload {
-        while (true) {
-            if (try self.processIncomingMessages(msgid)) |result| {
-                return result;
-            }
+    /// Sends an error response to an incoming Neovim request (`msgid`).
+    pub fn replyError(self: *Client, msgid: u32, err_val: anytype) ClientError!void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
 
-            var buffer: [4096]u8 = undefined;
-            const read_bytes = (&self.transport).read(buffer[0..]) catch |err| {
-                if (err == transport.Transport.ReadError.ConnectionClosed) {
-                    self.connected = false;
-                    return error.ConnectionClosed;
-                }
-                return err;
-            };
-
-            if (read_bytes == 0) {
-                self.connected = false;
-                return error.ConnectionClosed;
-            }
-
-            try self.read_buffer.appendSlice(self.allocator, buffer[0..read_bytes]);
-        }
+        defer _ = self.scratch_arena.reset(.retain_capacity);
+        const err_payload = try msgpack.toPayload(self.scratch_arena.allocator(), err_val);
+        return self.respondLocked(msgid, err_payload, msgpack.nil());
     }
 
-    /// Decodes buffered messages and returns a response when it matches the awaited id.
-    fn processIncomingMessages(self: *Client, expected_msgid: u32) ClientError!?msgpack.Payload {
-        while (true) {
-            const decoded_opt = try self.tryDecodeMessage();
-            if (decoded_opt == null) return null;
-
-            var decoded = decoded_opt.?;
-            defer protocol.message.deinitMessage(&decoded.message, self.allocator);
-
-            switch (decoded.message) {
-                .Response => |resp| {
-                    if (resp.msgid != expected_msgid) {
-                        return error.UnexpectedMessage;
-                    }
-
-                    if (resp.@"error") |_| {
-                        return error.NvimError;
-                    }
-
-                    if (resp.result) |res_payload| {
-                        const cloned = try payload_utils.clonePayload(self.allocator, res_payload);
-                        return cloned;
-                    }
-
-                    return msgpack.Payload.nilToPayload();
-                },
-                .Notification => |notif| {
-                    // Call event handler if registered
-                    if (self.event_handler) |handler| {
-                        handler(notif.method, notif.params, self.event_userdata);
-                    }
-                    continue;
-                },
-                .Request => {
-                    return error.UnexpectedMessage;
-                },
-            }
-        }
+    /// Sends a raw RPC response `[1, msgid, err_payload, result_payload]`.
+    pub fn respond(
+        self: *Client,
+        msgid: u32,
+        err_payload: msgpack.Payload,
+        result_payload: msgpack.Payload,
+    ) ClientError!void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.respondLocked(msgid, err_payload, result_payload);
     }
 
-    /// Attempts to parse a message from the accumulated read buffer, leaving partial data intact.
-    fn tryDecodeMessage(self: *Client) ClientError!?protocol.decoder.DecodeResult {
-        if (self.read_buffer.items.len == 0) return null;
+    fn respondLocked(
+        self: *Client,
+        msgid: u32,
+        err_payload: msgpack.Payload,
+        result_payload: msgpack.Payload,
+    ) ClientError!void {
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
 
-        const decode_res = protocol.decode(self.allocator, self.read_buffer.items) catch |err| switch (err) {
-            msgpack.MsgPackError.LengthReading => return null,
+        const writer = self.transport.writer();
+        rpc.encodeResponse(writer, msgid, err_payload, result_payload) catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+        writer.flush() catch |err| {
+            return self.handleWriteFailureLocked(err);
+        };
+    }
+
+    /// Waits up to `timeout_ms` for a single incoming message and dispatches it
+    /// (notifications and incoming requests). Returns `true` if a message was
+    /// processed, `false` on timeout.
+    pub fn poll(self: *Client, timeout_ms: u32) ClientError!bool {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.connected or !self.transport.isOpen()) return error.NotConnected;
+
+        const deadline: std.Io.Timeout = .{ .deadline = .fromNow(self.io, .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(timeout_ms),
+        }) };
+        self.transport.setReadTimeout(deadline);
+        defer self.transport.setReadTimeout(.none);
+
+        const msg = self.readMessageLocked() catch |err| switch (err) {
+            error.Timeout => return false,
             else => return err,
         };
-
-        try self.read_buffer.replaceRange(self.allocator, 0, decode_res.bytes_read, &.{});
-        return decode_res;
+        switch (msg) {
+            .notification => |n| try self.dispatchNotificationLocked(n),
+            .request => |r| try self.dispatchRequestLocked(r),
+            .response => |resp| {
+                // Late response to a timed-out request.
+                if (resp.msgid < self.next_msgid.load(.monotonic)) {
+                    resp.deinit(self.allocator);
+                } else {
+                    resp.deinit(self.allocator);
+                    return error.UnexpectedResponse;
+                }
+            },
+        }
+        return true;
     }
 
-    /// Rebuilds the cached API metadata from the payload returned by `nvim_get_api_info`.
-    fn loadApiInfo(self: *Client, payload: msgpack.Payload) ApiParseError!void {
-        _ = self.api_arena.reset(.free_all);
-        const arena = self.api_arena.allocator();
+    /// Pops the oldest queued notification, or returns `null` if empty.
+    /// Caller owns the returned `Notification` and must call `.deinit(client.allocator)`.
+    pub fn popNotification(self: *Client) ?rpc.Notification {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending_notifications.popFront();
+    }
 
-        const root_arr = switch (payload) {
-            .arr => payload.arr,
-            else => return ApiParseError.InvalidFormat,
+    /// Returns the number of queued unread notifications.
+    pub fn pendingNotificationCount(self: *Client) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending_notifications.len;
+    }
+
+    /// Pops the oldest queued incoming request, or returns `null` if empty.
+    /// Caller owns the returned `Request` and must call `.deinit(client.allocator)`.
+    pub fn popRequest(self: *Client) ?rpc.Request {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending_requests.popFront();
+    }
+
+    /// Returns the number of queued unhandled incoming requests.
+    pub fn pendingRequestCount(self: *Client) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending_requests.len;
+    }
+
+    fn awaitResponseLocked(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        expected_msgid: u32,
+        timeout_ms: u32,
+    ) ClientError!msgpack.Payload {
+        const timeout: std.Io.Timeout = if (timeout_ms == 0)
+            .none
+        else
+            .{ .deadline = .fromNow(self.io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(timeout_ms),
+            }) };
+        self.transport.setReadTimeout(timeout);
+        defer self.transport.setReadTimeout(.none);
+
+        while (true) {
+            const msg = try self.readMessageLocked();
+            switch (msg) {
+                .response => |resp| {
+                    if (resp.msgid < expected_msgid) {
+                        resp.deinit(self.allocator);
+                        continue;
+                    }
+                    if (resp.msgid > expected_msgid) {
+                        resp.deinit(self.allocator);
+                        return error.UnexpectedResponse;
+                    }
+                    if (resp.err != .nil) {
+                        self.recordNvimErrorLocked(resp.err);
+                        resp.deinit(self.allocator);
+                        return error.NvimError;
+                    }
+                    const result_payload = resp.result;
+                    resp.err.free(self.allocator);
+                    if (allocator.ptr == self.allocator.ptr and allocator.vtable == self.allocator.vtable) {
+                        return result_payload;
+                    }
+                    defer result_payload.free(self.allocator);
+                    return try result_payload.deepClone(allocator);
+                },
+                .notification => |n| try self.dispatchNotificationLocked(n),
+                .request => |r| try self.dispatchRequestLocked(r),
+            }
+        }
+    }
+
+    fn readMessageLocked(self: *Client) ClientError!rpc.Message {
+        const reader = self.transport.reader();
+        return rpc.decodeMessage(self.allocator, reader, self.parse_limits) catch |err| switch (err) {
+            error.EndOfStream => {
+                self.connected = false;
+                return error.ConnectionClosed;
+            },
+            error.ReadFailed => {
+                const terr = self.transport.lastReadError() orelse error.InputOutput;
+                if (terr == error.ConnectionClosed or terr == error.BrokenPipe) {
+                    self.connected = false;
+                }
+                return terr;
+            },
+            else => |e| return e,
         };
-        if (root_arr.len < 2) return ApiParseError.InvalidFormat;
+    }
 
-        const channel_id = try payloadToI64(root_arr[0]);
-        const metadata_payload = root_arr[1];
-
-        const metadata_map = switch (metadata_payload) {
-            .map => metadata_payload,
-            else => return ApiParseError.InvalidFormat,
+    fn dispatchNotificationLocked(self: *Client, notif: rpc.Notification) ClientError!void {
+        if (self.notification_handler) |handler| {
+            defer notif.deinit(self.allocator);
+            handler(notif.method, notif.params, self.notification_userdata);
+            return;
+        }
+        if (self.max_queue_len == 0) {
+            notif.deinit(self.allocator);
+            return;
+        }
+        if (self.pending_notifications.len >= self.max_queue_len) {
+            if (self.pending_notifications.popFront()) |oldest| {
+                oldest.deinit(self.allocator);
+            }
+        }
+        self.pending_notifications.pushBack(self.allocator, notif) catch {
+            notif.deinit(self.allocator);
+            return error.OutOfMemory;
         };
+    }
 
-        const version_payload = try mapGetRequired(metadata_map, "version");
-        const functions_payload = try mapGetRequired(metadata_map, "functions");
+    fn dispatchRequestLocked(self: *Client, req: rpc.Request) ClientError!void {
+        if (self.request_handler) |handler| {
+            defer req.deinit(self.allocator);
+            var reply_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer reply_arena.deinit();
 
-        const version = try parseVersion(arena, version_payload);
-        const functions = try parseFunctions(arena, functions_payload);
-
-        self.api_info = ApiInfo{
-            .channel_id = channel_id,
-            .version = version,
-            .functions = functions,
+            const reply_val = handler(reply_arena.allocator(), req.method, req.params, self.request_userdata);
+            switch (reply_val) {
+                .ok => |res| try self.respondLocked(req.msgid, msgpack.nil(), res),
+                .err => |e| try self.respondLocked(req.msgid, e, msgpack.nil()),
+            }
+            return;
+        }
+        if (self.max_queue_len == 0) {
+            req.deinit(self.allocator);
+            return;
+        }
+        if (self.pending_requests.len >= self.max_queue_len) {
+            if (self.pending_requests.popFront()) |oldest| {
+                oldest.deinit(self.allocator);
+            }
+        }
+        self.pending_requests.pushBack(self.allocator, req) catch {
+            req.deinit(self.allocator);
+            return error.OutOfMemory;
         };
+    }
+
+    fn handleWriteFailureLocked(self: *Client, err: rpc.EncodeRpcError) ClientError {
+        switch (err) {
+            error.WriteFailed => {
+                const terr = self.transport.lastWriteError() orelse error.InputOutput;
+                if (terr == error.ConnectionClosed or terr == error.BrokenPipe) {
+                    self.connected = false;
+                }
+                return terr;
+            },
+            error.MessageTooLarge => return error.MessageTooLarge,
+        }
+    }
+
+    fn recordNvimErrorLocked(self: *Client, err_payload: msgpack.Payload) void {
+        if (self.last_nvim_error) |prev| {
+            self.allocator.free(prev);
+            self.last_nvim_error = null;
+        }
+        switch (err_payload) {
+            .str => |s| {
+                self.last_nvim_error = self.allocator.dupe(u8, s.value()) catch null;
+            },
+            .arr => |arr| {
+                if (arr.len >= 2 and arr[1] == .str) {
+                    self.last_nvim_error = self.allocator.dupe(u8, arr[1].str.value()) catch null;
+                } else if (arr.len >= 1 and arr[0] == .str) {
+                    self.last_nvim_error = self.allocator.dupe(u8, arr[0].str.value()) catch null;
+                }
+            },
+            else => {},
+        }
     }
 };
 
-test "next message id increments" {
-    var client = try Client.init(std.testing.allocator, .{ .socket_path = "/tmp/nvim.sock" });
-    defer client.deinit();
+fn encodeArgsSlice(arena: std.mem.Allocator, args: anytype) msgpack.EncodeError![]const msgpack.Payload {
+    const T = @TypeOf(args);
+    if (T == void) return &.{};
+    if (T == []const msgpack.Payload or T == []msgpack.Payload) return args;
 
-    try std.testing.expectEqual(@as(u32, 0), client.nextMessageId());
-    try std.testing.expectEqual(@as(u32, 1), client.nextMessageId());
-}
-
-fn payloadToI64(payload: msgpack.Payload) ApiParseError!i64 {
-    return switch (payload) {
-        .int => payload.int,
-        .uint => |v| std.math.cast(i64, v) orelse return ApiParseError.InvalidFormat,
-        else => ApiParseError.InvalidFormat,
-    };
-}
-
-fn payloadToU32(payload: msgpack.Payload) ApiParseError!u32 {
-    const value = try payloadToI64(payload);
-    return std.math.cast(u32, value) orelse ApiParseError.InvalidFormat;
-}
-
-fn payloadToBool(payload: msgpack.Payload) ApiParseError!bool {
-    return switch (payload) {
-        .bool => payload.bool,
-        else => ApiParseError.InvalidFormat,
-    };
-}
-
-fn payloadToString(arena: std.mem.Allocator, payload: msgpack.Payload) ApiParseError![]const u8 {
-    return switch (payload) {
-        .str => |s| arena.dupe(u8, s.value()) catch ApiParseError.OutOfMemory,
-        else => ApiParseError.InvalidFormat,
-    };
-}
-
-fn mapGetOptional(map: msgpack.Payload, key: []const u8) ApiParseError!?msgpack.Payload {
-    return map.mapGet(key) catch return ApiParseError.InvalidFormat;
-}
-
-fn mapGetRequired(map: msgpack.Payload, key: []const u8) ApiParseError!msgpack.Payload {
-    const maybe = try mapGetOptional(map, key);
-    return maybe orelse ApiParseError.MissingField;
-}
-
-/// Extracts the version block from the API metadata map, copying owned strings into the arena.
-fn parseVersion(arena: std.mem.Allocator, payload: msgpack.Payload) ApiParseError!ApiVersion {
-    const version_map = switch (payload) {
-        .map => payload,
-        else => return ApiParseError.InvalidFormat,
-    };
-
-    const major = try payloadToI64(try mapGetRequired(version_map, "major"));
-    const minor = try payloadToI64(try mapGetRequired(version_map, "minor"));
-    const patch = try payloadToI64(try mapGetRequired(version_map, "patch"));
-    const api_level = try payloadToI64(try mapGetRequired(version_map, "api_level"));
-    const api_compatible = try payloadToI64(try mapGetRequired(version_map, "api_compatible"));
-
-    const api_prerelease = if (try mapGetOptional(version_map, "api_prerelease")) |value|
-        try payloadToBool(value)
-    else
-        false;
-
-    const prerelease = if (try mapGetOptional(version_map, "prerelease")) |value|
-        try payloadToBool(value)
-    else
-        false;
-
-    const build = if (try mapGetOptional(version_map, "build")) |value| blk: {
-        break :blk payloadToString(arena, value) catch null;
-    } else null;
-
-    return ApiVersion{
-        .major = major,
-        .minor = minor,
-        .patch = patch,
-        .api_level = api_level,
-        .api_compatible = api_compatible,
-        .api_prerelease = api_prerelease,
-        .prerelease = prerelease,
-        .build = build,
-    };
-}
-
-/// Parses and arena-allocates the array of API function descriptors.
-fn parseFunctions(arena: std.mem.Allocator, payload: msgpack.Payload) ApiParseError![]const ApiFunction {
-    const fn_arr = switch (payload) {
-        .arr => payload.arr,
-        else => return ApiParseError.InvalidFormat,
-    };
-
-    const functions = arena.alloc(ApiFunction, fn_arr.len) catch return ApiParseError.OutOfMemory;
-    for (fn_arr, 0..) |function_payload, idx| {
-        functions[idx] = try parseFunction(arena, function_payload);
+    const info = @typeInfo(T);
+    if (info == .@"struct" and info.@"struct".is_tuple) {
+        const n = info.@"struct".field_names.len;
+        if (n == 0) return &.{};
+        const params = try arena.alloc(msgpack.Payload, n);
+        inline for (info.@"struct".field_names, 0..) |field_name, i| {
+            params[i] = try msgpack.toPayload(arena, @field(args, field_name));
+        }
+        return params;
     }
 
-    return functions;
+    @compileError("RPC args must be a tuple (.{...}), void, or []const msgpack.Payload, found " ++ @typeName(T));
 }
 
-fn parseFunction(arena: std.mem.Allocator, payload: msgpack.Payload) ApiParseError!ApiFunction {
-    const fn_map = switch (payload) {
-        .map => payload,
-        else => return ApiParseError.InvalidFormat,
-    };
-
-    const name = try payloadToString(arena, try mapGetRequired(fn_map, "name"));
-    const return_type = try payloadToString(arena, try mapGetRequired(fn_map, "return_type"));
-    const since = try payloadToU32(try mapGetRequired(fn_map, "since"));
-    const method = try payloadToBool(try mapGetRequired(fn_map, "method"));
-    const params_payload = try mapGetRequired(fn_map, "parameters");
-    const params_arr = switch (params_payload) {
-        .arr => params_payload.arr,
-        else => return ApiParseError.InvalidFormat,
-    };
-
-    const parameters = arena.alloc(ApiParameter, params_arr.len) catch return ApiParseError.OutOfMemory;
-    for (params_arr, 0..) |param_entry, idx| {
-        const entry_arr = switch (param_entry) {
-            .arr => param_entry.arr,
-            else => return ApiParseError.InvalidFormat,
-        };
-        if (entry_arr.len < 2) return ApiParseError.InvalidFormat;
-        parameters[idx] = ApiParameter{
-            .type_name = try payloadToString(arena, entry_arr[0]),
-            .name = try payloadToString(arena, entry_arr[1]),
-        };
-    }
-
-    return ApiFunction{
-        .name = name,
-        .since = since,
-        .method = method,
-        .return_type = return_type,
-        .parameters = parameters,
-    };
-}
-
-const TestTransport = struct {
+fn createTransport(
     allocator: std.mem.Allocator,
-    written: std.ArrayListUnmanaged(u8),
-    read_data: []u8,
-    read_offset: usize = 0,
-    connected: bool = true,
-
-    fn init(allocator: std.mem.Allocator, data: []const u8) !TestTransport {
-        const copy = try allocator.alloc(u8, data.len);
-        @memcpy(copy, data);
-        return TestTransport{
-            .allocator = allocator,
-            .written = .{},
-            .read_data = copy,
-        };
-    }
-
-    fn deinit(self: *TestTransport) void {
-        self.written.deinit(self.allocator);
-        self.allocator.free(self.read_data);
-    }
-
-    fn connect(tr: *transport.Transport, _: []const u8) anyerror!void {
-        const self = tr.downcast(TestTransport);
-        self.connected = true;
-    }
-
-    fn disconnect(tr: *transport.Transport) void {
-        const self = tr.downcast(TestTransport);
-        self.connected = false;
-    }
-
-    fn read(tr: *transport.Transport, buffer: []u8) transport.Transport.ReadError!usize {
-        const self = tr.downcast(TestTransport);
-        if (self.read_offset >= self.read_data.len) return 0;
-        const remaining = self.read_data.len - self.read_offset;
-        const amount = @min(buffer.len, remaining);
-        @memcpy(buffer[0..amount], self.read_data[self.read_offset .. self.read_offset + amount]);
-        self.read_offset += amount;
-        return amount;
-    }
-
-    fn write(tr: *transport.Transport, data: []const u8) transport.Transport.WriteError!void {
-        const self = tr.downcast(TestTransport);
-        self.written.appendSlice(self.allocator, data) catch return transport.Transport.WriteError.UnexpectedError;
-    }
-
-    fn isConnected(tr: *const transport.Transport) bool {
-        const self = tr.downcastConst(TestTransport);
-        return self.connected;
-    }
-
-    pub const vtable = transport.Transport.VTable{
-        .connect = connect,
-        .disconnect = disconnect,
-        .read = read,
-        .write = write,
-        .is_connected = isConnected,
+    io: std.Io,
+    options: ClientOptions,
+) !Transport {
+    return switch (options.transport) {
+        .unix => |path| (try transport_mod.unix.UnixSocket.connect(allocator, io, path)).asTransport(),
+        .named_pipe => |path| (try transport_mod.pipe_windows.WindowsPipe.connect(allocator, io, path, options.timeout_ms)).asTransport(),
+        .tcp => |endpoint| (try transport_mod.tcp.TcpSocket.connect(allocator, io, endpoint.host, endpoint.port, options.timeout_ms)).asTransport(),
+        .stdio => (try transport_mod.stdio.Stdio.init(allocator, io)).asTransport(),
+        .child => |child_opts| (try transport_mod.child.ChildProcess.spawn(allocator, io, child_opts)).asTransport(),
+        .socket => |path| if (builtin.os.tag == .windows)
+            (try transport_mod.pipe_windows.WindowsPipe.connect(allocator, io, path, options.timeout_ms)).asTransport()
+        else
+            (try transport_mod.unix.UnixSocket.connect(allocator, io, path)).asTransport(),
+        .custom => |tr| tr,
     };
-};
-
-fn buildSampleApiInfoPayload(allocator: std.mem.Allocator) !msgpack.Payload {
-    var root = try msgpack.Payload.arrPayload(2, allocator);
-    errdefer root.free(allocator);
-
-    root.arr[0] = msgpack.Payload.intToPayload(3);
-
-    var metadata = msgpack.Payload.mapPayload(allocator);
-    errdefer metadata.free(allocator);
-
-    var version = msgpack.Payload.mapPayload(allocator);
-    errdefer version.free(allocator);
-    try version.mapPut("major", msgpack.Payload.intToPayload(0));
-    try version.mapPut("minor", msgpack.Payload.intToPayload(9));
-    try version.mapPut("patch", msgpack.Payload.intToPayload(1));
-    try version.mapPut("api_level", msgpack.Payload.intToPayload(12));
-    try version.mapPut("api_compatible", msgpack.Payload.intToPayload(0));
-    try version.mapPut("api_prerelease", msgpack.Payload.boolToPayload(true));
-    try version.mapPut("prerelease", msgpack.Payload.boolToPayload(false));
-    try version.mapPut("build", try msgpack.Payload.strToPayload("nightly", allocator));
-    try metadata.mapPut("version", version);
-
-    var functions = try msgpack.Payload.arrPayload(1, allocator);
-    errdefer functions.free(allocator);
-
-    var function_entry = msgpack.Payload.mapPayload(allocator);
-    errdefer function_entry.free(allocator);
-    try function_entry.mapPut("name", try msgpack.Payload.strToPayload("sample_fn", allocator));
-    try function_entry.mapPut("return_type", try msgpack.Payload.strToPayload("String", allocator));
-    try function_entry.mapPut("since", msgpack.Payload.intToPayload(1));
-    try function_entry.mapPut("method", msgpack.Payload.boolToPayload(false));
-
-    var params = try msgpack.Payload.arrPayload(2, allocator);
-    errdefer params.free(allocator);
-
-    var param0 = try msgpack.Payload.arrPayload(2, allocator);
-    param0.arr[0] = try msgpack.Payload.strToPayload("Integer", allocator);
-    param0.arr[1] = try msgpack.Payload.strToPayload("param1", allocator);
-    params.arr[0] = param0;
-
-    var param1 = try msgpack.Payload.arrPayload(2, allocator);
-    param1.arr[0] = try msgpack.Payload.strToPayload("String", allocator);
-    param1.arr[1] = try msgpack.Payload.strToPayload("param2", allocator);
-    params.arr[1] = param1;
-
-    try function_entry.mapPut("parameters", params);
-    functions.arr[0] = function_entry;
-    try metadata.mapPut("functions", functions);
-
-    root.arr[1] = metadata;
-    return root;
 }
 
-test "parseVersion extracts fields" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+test "Client call, notify, and request/response over MemoryTransport" {
     const allocator = std.testing.allocator;
+    const mem = try transport_mod.MemoryTransport.create(allocator);
 
-    var version_payload = msgpack.Payload.mapPayload(allocator);
-    defer version_payload.free(allocator);
-    try version_payload.mapPut("major", msgpack.Payload.intToPayload(1));
-    try version_payload.mapPut("minor", msgpack.Payload.intToPayload(2));
-    try version_payload.mapPut("patch", msgpack.Payload.intToPayload(3));
-    try version_payload.mapPut("api_level", msgpack.Payload.intToPayload(10));
-    try version_payload.mapPut("api_compatible", msgpack.Payload.intToPayload(9));
-    try version_payload.mapPut("api_prerelease", msgpack.Payload.boolToPayload(false));
-    try version_payload.mapPut("prerelease", msgpack.Payload.boolToPayload(true));
+    var frame_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer frame_buf.deinit();
 
-    const version = try parseVersion(arena.allocator(), version_payload);
-    try std.testing.expectEqual(@as(i64, 1), version.major);
-    try std.testing.expectEqual(@as(i64, 2), version.minor);
-    try std.testing.expect(version.build == null);
-}
+    // Queue response for msgid 0: 42
+    try rpc.encodeResponse(&frame_buf.writer, 0, msgpack.nil(), msgpack.int(42));
+    // Queue response for msgid 1: "hello"
+    const s = try msgpack.string(allocator, "hello");
+    defer s.free(allocator);
+    try rpc.encodeResponse(&frame_buf.writer, 1, msgpack.nil(), s);
+    try mem.appendIncoming(frame_buf.written());
 
-test "parseFunction missing parameters returns error" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = std.testing.allocator;
-
-    var fn_map = msgpack.Payload.mapPayload(allocator);
-    defer fn_map.free(allocator);
-    try fn_map.mapPut("name", try msgpack.Payload.strToPayload("foo", allocator));
-    try fn_map.mapPut("return_type", try msgpack.Payload.strToPayload("void", allocator));
-    try fn_map.mapPut("since", msgpack.Payload.intToPayload(0));
-    try fn_map.mapPut("method", msgpack.Payload.boolToPayload(false));
-
-    try std.testing.expectError(ApiParseError.MissingField, parseFunction(arena.allocator(), fn_map));
-}
-
-test "refreshApiInfo loads metadata" {
-    const allocator = std.testing.allocator;
-    var api_payload = try buildSampleApiInfoPayload(allocator);
-    defer api_payload.free(allocator);
-
-    const cloned = try payload_utils.clonePayload(allocator, api_payload);
-    var response_msg = protocol.message.Response{
-        .msgid = 0,
-        .result = cloned,
-    };
-    const encoded_response = try protocol.encodeResponse(allocator, response_msg);
-    defer allocator.free(encoded_response);
-    if (response_msg.result) |*res| res.*.free(allocator);
-
-    var test_transport = try TestTransport.init(allocator, encoded_response);
-    defer test_transport.deinit();
-
-    var client = Client{
-        .allocator = allocator,
-        .options = .{},
-        .transport_kind = .unix_socket,
-        .transport_unix = null,
-        .transport = transport.Transport.init(&test_transport, &TestTransport.vtable),
-        .connected = true,
-        .next_msgid = std.atomic.Value(u32).init(0),
-        .read_buffer = .{},
-        .api_arena = std.heap.ArenaAllocator.init(allocator),
-        .api_info = null,
-    };
+    var client = try Client.connect(allocator, std.testing.io, .{
+        .transport = .{ .custom = mem.asTransport() },
+        .skip_api_info = true,
+    });
     defer client.deinit();
 
-    try client.refreshApiInfo();
+    const n = try client.call(i64, "nvim_eval", .{"40 + 2"});
+    try std.testing.expectEqual(@as(i64, 42), n);
 
-    const info = client.getApiInfo() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(i64, 3), info.channel_id);
-    try std.testing.expectEqual(@as(i64, 0), info.version.major);
-    try std.testing.expect(info.version.build != null);
-    try std.testing.expectEqualStrings("nightly", info.version.build.?);
-    try std.testing.expectEqual(@as(usize, 1), info.functions.len);
-    try std.testing.expectEqualStrings("sample_fn", info.functions[0].name);
-    try std.testing.expectEqual(@as(usize, 2), info.functions[0].parameters.len);
-    try std.testing.expectEqualStrings("param1", info.functions[0].parameters[0].name);
+    var owned = try client.callOwned([]const u8, "nvim_eval", .{"'hello'"});
+    defer owned.deinit();
+    try std.testing.expectEqualStrings("hello", owned.value);
 
-    var decoded_req = try protocol.decode(allocator, test_transport.written.items);
-    defer protocol.message.deinitMessage(&decoded_req.message, allocator);
-    try std.testing.expectEqual(decoded_req.bytes_read, test_transport.written.items.len);
-    switch (decoded_req.message) {
-        .Request => |req| {
-            try std.testing.expectEqualStrings("nvim_get_api_info", req.method);
-            const params_len = try req.params.getArrLen();
-            try std.testing.expectEqual(@as(usize, 0), params_len);
-        },
-        else => return error.TestExpectedEqual,
-    }
+    try client.notify("nvim_command", .{"echo 1"});
+
+    // Verify all 3 outgoing frames were encoded properly.
+    var out_reader: std.Io.Reader = .fixed(mem.writtenSlice());
+    const m0 = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer m0.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), m0.request.msgid);
+    try std.testing.expectEqualStrings("nvim_eval", m0.request.method);
+
+    const m1 = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer m1.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 1), m1.request.msgid);
+
+    const m2 = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer m2.deinit(allocator);
+    try std.testing.expectEqualStrings("nvim_command", m2.notification.method);
+}
+
+test "Client queues notifications and requests when no handlers are installed" {
+    const allocator = std.testing.allocator;
+    const mem = try transport_mod.MemoryTransport.create(allocator);
+
+    var frame_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer frame_buf.deinit();
+
+    const p0 = try msgpack.string(allocator, "ev1");
+    defer p0.free(allocator);
+    try rpc.encodeNotification(&frame_buf.writer, "redraw", &.{p0});
+    try rpc.encodeRequest(&frame_buf.writer, 99, "zig_cb", &.{msgpack.int(7)});
+    try rpc.encodeResponse(&frame_buf.writer, 0, msgpack.nil(), msgpack.boolean(true));
+    try mem.appendIncoming(frame_buf.written());
+
+    var client = try Client.connect(allocator, std.testing.io, .{
+        .transport = .{ .custom = mem.asTransport() },
+        .skip_api_info = true,
+    });
+    defer client.deinit();
+
+    try std.testing.expectEqual(true, try client.call(bool, "ping", {}));
+    try std.testing.expectEqual(@as(usize, 1), client.pendingNotificationCount());
+    try std.testing.expectEqual(@as(usize, 1), client.pendingRequestCount());
+
+    const notif = client.popNotification().?;
+    defer notif.deinit(allocator);
+    try std.testing.expectEqualStrings("redraw", notif.method);
+
+    const req = client.popRequest().?;
+    defer req.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 99), req.msgid);
+    try std.testing.expectEqualStrings("zig_cb", req.method);
+
+    try client.reply(req.msgid, "ok");
+
+    var out_reader: std.Io.Reader = .fixed(mem.writtenSlice());
+    const sent_req = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer sent_req.deinit(allocator);
+    const sent_reply = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer sent_reply.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 99), sent_reply.response.msgid);
+    try std.testing.expectEqualStrings("ok", try msgpack.expectString(sent_reply.response.result));
+}
+
+test "Client invokes notification and request callbacks synchronously" {
+    const allocator = std.testing.allocator;
+    const mem = try transport_mod.MemoryTransport.create(allocator);
+
+    var frame_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer frame_buf.deinit();
+
+    try rpc.encodeNotification(&frame_buf.writer, "ping_evt", &.{msgpack.int(5)});
+    try rpc.encodeRequest(&frame_buf.writer, 77, "add_one", &.{msgpack.int(10)});
+    try rpc.encodeResponse(&frame_buf.writer, 0, msgpack.nil(), msgpack.nil());
+    try mem.appendIncoming(frame_buf.written());
+
+    var client = try Client.connect(allocator, std.testing.io, .{
+        .transport = .{ .custom = mem.asTransport() },
+        .skip_api_info = true,
+    });
+    defer client.deinit();
+
+    const State = struct {
+        notif_sum: i64 = 0,
+        fn onNotif(method: []const u8, params: []const msgpack.Payload, ud: ?*anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (std.mem.eql(u8, method, "ping_evt") and params.len == 1) {
+                st.notif_sum += msgpack.asI64(params[0]) orelse 0;
+            }
+        }
+        fn onReq(alloc: std.mem.Allocator, method: []const u8, params: []const msgpack.Payload, _: ?*anyopaque) RequestResult {
+            if (std.mem.eql(u8, method, "add_one") and params.len == 1) {
+                const v = msgpack.asI64(params[0]) orelse 0;
+                return .{ .ok = msgpack.int(v + 1) };
+            }
+            const err_msg = msgpack.string(alloc, "unknown method") catch return .{ .err = msgpack.nil() };
+            return .{ .err = err_msg };
+        }
+    };
+    var state = State{};
+    client.setNotificationHandler(State.onNotif, &state);
+    client.setRequestHandler(State.onReq, &state);
+
+    try client.call(void, "sync_op", .{});
+    try std.testing.expectEqual(@as(i64, 5), state.notif_sum);
+    try std.testing.expectEqual(@as(usize, 0), client.pendingNotificationCount());
+    try std.testing.expectEqual(@as(usize, 0), client.pendingRequestCount());
+
+    var out_reader: std.Io.Reader = .fixed(mem.writtenSlice());
+    const out0 = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer out0.deinit(allocator);
+    const out1 = try rpc.decodeMessage(allocator, &out_reader, rpc.default_limits);
+    defer out1.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 77), out1.response.msgid);
+    try std.testing.expectEqual(@as(i64, 11), try msgpack.expectInt(i64, out1.response.result));
+}
+
+test "Client handles NvimError, timeout, EOF, stale replies, and queue eviction" {
+    const allocator = std.testing.allocator;
+    const mem = try transport_mod.MemoryTransport.create(allocator);
+
+    var frame_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer frame_buf.deinit();
+
+    // Error response for msgid 0: [0, "invalid expr"]
+    const err_arr = try msgpack.toPayload(allocator, .{ @as(i64, 0), "invalid expr" });
+    defer err_arr.free(allocator);
+    try rpc.encodeResponse(&frame_buf.writer, 0, err_arr, msgpack.nil());
+    try mem.appendIncoming(frame_buf.written());
+
+    var client = try Client.connect(allocator, std.testing.io, .{
+        .transport = .{ .custom = mem.asTransport() },
+        .skip_api_info = true,
+        .timeout_ms = 20,
+        .max_queue_len = 2,
+    });
+    defer client.deinit();
+
+    // 1) NvimError + lastErrorMessage
+    try std.testing.expectError(error.NvimError, client.call(i64, "nvim_eval", .{"bad"}));
+    try std.testing.expectEqualStrings("invalid expr", client.lastErrorMessage().?);
+
+    // 2) Timeout on msgid 1 when no response arrives
+    try std.testing.expectError(error.Timeout, client.call(i64, "nvim_eval", .{"slow"}));
+
+    // 3) Stale reply for msgid 1 followed by valid reply for msgid 2, plus 3 notifications (queue limit 2)
+    frame_buf.clearRetainingCapacity();
+    try rpc.encodeNotification(&frame_buf.writer, "n1", &.{});
+    try rpc.encodeNotification(&frame_buf.writer, "n2", &.{});
+    try rpc.encodeNotification(&frame_buf.writer, "n3", &.{});
+    try rpc.encodeResponse(&frame_buf.writer, 1, msgpack.nil(), msgpack.int(111));
+    try rpc.encodeResponse(&frame_buf.writer, 2, msgpack.nil(), msgpack.int(222));
+    try mem.appendIncoming(frame_buf.written());
+
+    const val = try client.call(i64, "nvim_eval", .{"222"});
+    try std.testing.expectEqual(@as(i64, 222), val);
+    try std.testing.expectEqual(@as(usize, 2), client.pendingNotificationCount());
+    const first_kept = client.popNotification().?;
+    defer first_kept.deinit(allocator);
+    try std.testing.expectEqualStrings("n2", first_kept.method);
+
+    // 4) poll returns false on empty timeout
+    try std.testing.expectEqual(false, try client.poll(10));
+
+    // 5) EOF -> ConnectionClosed
+    client.setTimeoutMs(0);
+    try std.testing.expectError(error.ConnectionClosed, client.call(i64, "nvim_eval", .{"1"}));
+    try std.testing.expect(!client.isConnected());
 }
