@@ -1,64 +1,72 @@
 const std = @import("std");
 const znvim = @import("znvim");
-const msgpack = znvim.msgpack;
-const helper = @import("connection_helper.zig");
 
-fn eventHandler(method: []const u8, params: msgpack.Value, userdata: ?*anyopaque) void {
-    _ = userdata;
-    std.debug.print("Event received: {s}\n", .{method});
+const HandlerState = struct {
+    out: *std.Io.Writer,
+    notification_count: usize = 0,
+    request_count: usize = 0,
 
-    if (params == .arr) {
-        std.debug.print("  Params count: {d}\n", .{params.arr.len});
+    fn onNotification(
+        method: []const u8,
+        params: []const znvim.msgpack.Payload,
+        userdata: ?*anyopaque,
+    ) void {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        self.notification_count += 1;
+        self.out.print("[notification] {s} (params={d})\n", .{ method, params.len }) catch {};
     }
-}
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    fn onRequest(
+        req_alloc: std.mem.Allocator,
+        method: []const u8,
+        params: []const znvim.msgpack.Payload,
+        userdata: ?*anyopaque,
+    ) znvim.RequestResult {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        self.request_count += 1;
+        self.out.print("[request] {s} (params={d})\n", .{ method, params.len }) catch {};
+        if (std.mem.eql(u8, method, "zig_greet") and params.len == 1) {
+            if (znvim.msgpack.asString(params[0])) |name| {
+                const msg = std.fmt.allocPrint(req_alloc, "Hello, {s}!", .{name}) catch return .{ .err = znvim.msgpack.nil() };
+                const payload = znvim.msgpack.string(req_alloc, msg) catch return .{ .err = znvim.msgpack.nil() };
+                return .{ .ok = payload };
+            }
+        }
+        return .{ .err = znvim.msgpack.nil() };
+    }
+};
 
-    std.debug.print("=== Event Handling Example ===\n\n", .{});
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    // Smart connect to Neovim
-    var client = try helper.smartConnect(allocator);
+    var out_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    defer stdout.interface.flush() catch {};
+    const out = &stdout.interface;
+
+    var client = try znvim.Client.connect(allocator, io, .{
+        .transport = .{ .child = .{ .extra_args = &.{"--clean"} } },
+        .timeout_ms = 5000,
+    });
     defer client.deinit();
 
-    std.debug.print("Setting event handler...\n", .{});
-    client.setEventHandler(eventHandler, null);
+    var state = HandlerState{ .out = out };
+    client.setNotificationHandler(HandlerState.onNotification, &state);
+    client.setRequestHandler(HandlerState.onRequest, &state);
 
-    const api_info = client.getApiInfo() orelse return error.NoApiInfo;
-    std.debug.print("Channel ID: {d}\n\n", .{api_info.channel_id});
+    const info = client.getApiInfo() orelse return error.ApiInfoUnavailable;
+    const lua =
+        \\local ch = ...
+        \\vim.rpcnotify(ch, "zig_status", "ready")
+        \\return vim.rpcrequest(ch, "zig_greet", "Neovim")
+    ;
+    var reply = try client.callOwned([]const u8, "nvim_exec_lua", .{ lua, .{info.channel_id} });
+    defer reply.deinit();
 
-    std.debug.print("Sending notification via lua...\n", .{});
-    const lua_code_str = try std.fmt.allocPrint(
-        allocator,
-        \\vim.rpcnotify({d}, "test_event", "hello", "world")
-    ,
-        .{api_info.channel_id},
-    );
-    defer allocator.free(lua_code_str);
-
-    const lua_code = try msgpack.string(allocator, lua_code_str);
-    defer msgpack.free(lua_code, allocator);
-
-    const empty_arr = try msgpack.array(allocator, &.{});
-    defer msgpack.free(empty_arr, allocator);
-
-    const result = try client.request("nvim_exec_lua", &.{ lua_code, empty_arr });
-    defer msgpack.free(result, allocator);
-
-    std.debug.print("Lua executed successfully\n\n", .{});
-
-    // Wait a bit for the notification to arrive
-    std.debug.print("Waiting for events...\n", .{});
-    std.Thread.sleep(200 * std.time.ns_per_ms);
-
-    // Make another request to trigger event processing
-    std.debug.print("Processing events...\n", .{});
-    const expr = try msgpack.string(allocator, "1");
-    defer msgpack.free(expr, allocator);
-    const eval_result = try client.request("nvim_eval", &.{expr});
-    defer msgpack.free(eval_result, allocator);
-
-    std.debug.print("Done!\n", .{});
+    try out.print("Lua received reply: {s}\n", .{reply.value});
+    try out.print("Summary: {d} notification(s), {d} request(s)\n", .{
+        state.notification_count,
+        state.request_count,
+    });
 }
