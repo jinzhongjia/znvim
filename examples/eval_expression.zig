@@ -1,99 +1,44 @@
 const std = @import("std");
 const znvim = @import("znvim");
-const msgpack = znvim.msgpack;
-const helper = @import("connection_helper.zig");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer switch (gpa.deinit()) {
-        .ok => {},
-        .leak => std.debug.print("Warning: Memory leak detected\n", .{}),
-    };
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    std.debug.print("=== Evaluate Expression Example ===\n\n", .{});
+    var out_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    defer stdout.interface.flush() catch {};
+    const out = &stdout.interface;
 
-    // Smart connect to Neovim
-    var client = try helper.smartConnect(allocator);
+    var args_it = try init.minimal.args.iterateAllocator(allocator);
+    defer args_it.deinit();
+    _ = args_it.next(); // skip executable name
+    const expr = args_it.next() orelse "join(['zig', '0.17', 'nvim'], '-')";
+
+    const transport: znvim.TransportConfig = if (init.environ_map.get("NVIM_LISTEN_ADDRESS")) |addr|
+        .{ .socket = addr }
+    else
+        .{ .child = .{ .extra_args = &.{"--clean"} } };
+
+    var client = try znvim.Client.connect(allocator, io, .{
+        .transport = transport,
+        .timeout_ms = 5000,
+    });
     defer client.deinit();
 
-    std.debug.print("Connected to Neovim!\n\n", .{});
+    var owned = try client.callOwned(znvim.msgpack.Payload, "nvim_eval", .{expr});
+    defer owned.deinit();
 
-    // Example 1: Evaluate a simple expression that returns a string
-    {
-        const expr1 = try msgpack.string(allocator, "join(['zig', 'nvim'], '-')");
-        defer msgpack.free(expr1, allocator);
-
-        const params1 = [_]msgpack.Value{expr1};
-        const result1 = try client.request("nvim_eval", &params1);
-        defer msgpack.free(result1, allocator);
-
-        std.debug.print("Expression: join(['zig', 'nvim'], '-')\n", .{});
-        switch (result1) {
-            .str => |s| std.debug.print("Result (string): {s}\n\n", .{s.value()}),
-            else => std.debug.print("Result: {any}\n\n", .{result1}),
-        }
+    try out.print("Expression: {s}\n", .{expr});
+    switch (owned.value) {
+        .nil => try out.writeAll("Result: nil\n"),
+        .bool => |b| try out.print("Result (bool): {}\n", .{b}),
+        .int => |v| try out.print("Result (int): {d}\n", .{v}),
+        .uint => |v| try out.print("Result (uint): {d}\n", .{v}),
+        .float => |v| try out.print("Result (float): {d}\n", .{v}),
+        .str => |s| try out.print("Result (str): {s}\n", .{s.value()}),
+        .arr => |a| try out.print("Result (array, len={d})\n", .{a.len}),
+        .map => |m| try out.print("Result (map, len={d})\n", .{m.count()}),
+        else => try out.print("Result ({s})\n", .{@tagName(owned.value)}),
     }
-
-    // Example 2: Evaluate an expression that returns a number
-    {
-        const expr2 = try msgpack.string(allocator, "2 + 3 * 4");
-        defer msgpack.free(expr2, allocator);
-
-        const params2 = [_]msgpack.Value{expr2};
-        const result2 = try client.request("nvim_eval", &params2);
-        defer msgpack.free(result2, allocator);
-
-        std.debug.print("Expression: 2 + 3 * 4\n", .{});
-        switch (result2) {
-            .int => |v| std.debug.print("Result (integer): {d}\n\n", .{v}),
-            .uint => |v| std.debug.print("Result (unsigned): {d}\n\n", .{v}),
-            else => std.debug.print("Result: {any}\n\n", .{result2}),
-        }
-    }
-
-    // Example 3: Evaluate an expression that returns a list
-    {
-        const expr3 = try msgpack.string(allocator, "range(1, 6)");
-        defer msgpack.free(expr3, allocator);
-
-        const params3 = [_]msgpack.Value{expr3};
-        const result3 = try client.request("nvim_eval", &params3);
-        defer msgpack.free(result3, allocator);
-
-        std.debug.print("Expression: range(1, 6)\n", .{});
-        switch (result3) {
-            .arr => |arr| {
-                std.debug.print("Result (array of {d} elements): [", .{arr.len});
-                for (arr, 0..) |item, i| {
-                    if (i > 0) std.debug.print(", ", .{});
-                    switch (item) {
-                        .int => |v| std.debug.print("{d}", .{v}),
-                        .uint => |v| std.debug.print("{d}", .{v}),
-                        else => std.debug.print("{any}", .{item}),
-                    }
-                }
-                std.debug.print("]\n\n", .{});
-            },
-            else => std.debug.print("Result: {any}\n\n", .{result3}),
-        }
-    }
-
-    // Example 4: Get Neovim version using expression
-    {
-        const expr4 = try msgpack.string(allocator, "v:version");
-        defer msgpack.free(expr4, allocator);
-
-        const params4 = [_]msgpack.Value{expr4};
-        const result4 = try client.request("nvim_eval", &params4);
-        defer msgpack.free(result4, allocator);
-
-        std.debug.print("Expression: v:version\n", .{});
-        switch (result4) {
-            .int => |v| std.debug.print("Neovim version: {d}\n\n", .{v}),
-            else => std.debug.print("Result: {any}\n\n", .{result4}),
-        }
-    }
-
-    std.debug.print("All expressions evaluated successfully!\n", .{});
 }
