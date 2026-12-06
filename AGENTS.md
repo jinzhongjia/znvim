@@ -82,7 +82,7 @@ znvim/
 ---
 
 ## Zig 0.17 Coding Conventions in This Repo
-- Use `zig fmt` formatting (`zig fmt --check .` in CI).
+- Use `zig fmt` formatting (`zig fmt --check src examples benchmark build.zig build.zig.zon` in CI).
 - Write `///` doc comments on all public declarations.
 - Keep unit and integration tests completely silent (no `std.debug.print`).
 - Always use `std.testing.allocator` and `std.testing.io` in tests; skip live `nvim` integration tests via `return error.SkipZigTest` when `nvim` is not on `PATH`.
@@ -93,7 +93,7 @@ znvim/
 ## Verification Commands
 
 ```sh
-zig fmt --check .
+zig fmt --check src examples benchmark build.zig build.zig.zon
 zig build
 zig build test --summary all
 zig build examples

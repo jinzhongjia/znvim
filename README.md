@@ -129,7 +129,7 @@ zig build
 zig build test --summary all
 
 # Check formatting
-zig fmt --check .
+zig fmt --check src examples benchmark build.zig build.zig.zon
 
 # Build benchmark & docs
 zig build benchmark
