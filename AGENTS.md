@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**znvim** is a Neovim MessagePack-RPC client library written in **Zig 0.17.x** (`minimum_zig_version = "0.17.0"`). It uses Zig 0.17's `std.Io` streaming I/O model (`std.Io.Reader`, `std.Io.Writer`, `std.Io.net`, `std.Io.Mutex`, `std.Io.Batch`, `std.process.spawn`) and depends on [`zig-msgpack`](https://github.com/zigcc/zig-msgpack) (`0.0.19`) for MessagePack wire serialization.
+**znvim** is a Neovim MessagePack-RPC client library written in **Zig 0.17.x** (`minimum_zig_version = "0.17.0"`). It uses Zig 0.17's `std.Io` streaming I/O model (`std.Io.Reader`, `std.Io.Writer`, `std.Io.net`, `std.Io.Mutex`, `std.Io.Batch`, `std.process.spawn`) and depends on [`zig-msgpack`](https://github.com/zigcc/zig-msgpack) (`0.0.20`) for MessagePack wire serialization.
 
 ### Key Characteristics
 - **Language**: Zig `0.17.x` only (no pre-0.17 compatibility shims)
@@ -53,18 +53,16 @@ znvim/
 ## Architecture & Key Design Decisions
 
 ### 1. MessagePack Facade (`src/msgpack.zig`)
-- Wraps `zig-msgpack` (`Payload`, `Encoder`, `Decoder`, `ParseLimits`, `Map`, `Str`, `Bin`, `EXT`, `Timestamp`).
-- Provides Neovim extension handle structs (`Buffer` = ext `0`, `Window` = ext `1`, `Tabpage` = ext `2`) whose ext payload is a MessagePack-encoded integer ID.
-- Provides `Bytes` wrapper to force MessagePack `bin` encoding (plain `[]const u8` / string literals encode as MessagePack `str`).
-- Implements `toPayload(allocator, value)`, `fromPayload(T, allocator, payload)`, `freeDecoded(T, allocator, value)`, and `Owned(T)`:
-  - Uses Zig 0.17 `@typeInfo(T).@"struct"` (`field_names`, `field_types`, `field_attrs`, `attrs.defaultValue(FieldType)`).
-  - Handles both `.int` and `.uint` from `zig-msgpack` when decoding Zig integer fields.
-  - Duplicates default string/slice field values via `cloneOwnedValue` so `freeDecoded` and `errdefer` cleanup are uniform and leak-free.
-  - Omits `null` optional fields when encoding structs as MessagePack maps.
+- Re-exports `zig-msgpack` (`Payload`, `Encoder`, `Decoder`, `SliceDecoder`, `decodeBorrowed`, `Parsed`/`Owned`, `ValueOptions`, `ParseLimits`, `Map`, `Str`, `Bin`, `EXT`, `Timestamp`, `MAX_SCALAR_LEN`, `extFrom*`).
+- Configures `rpc_value_options = .{ .struct_as_map = true, .enum_as_string = true }` matching Neovim RPC conventions.
+- Provides Neovim extension handle structs (`Buffer` = ext `0`, `Window` = ext `1`, `Tabpage` = ext `2`) using allocator-free `extFromInt` / `EXT.decodeInt` plus `msgpackWrite` / `msgpackRead` hooks for direct typed streaming.
+- Provides `Bytes` wrapper with `msgpackWrite` / `msgpackRead` hooks to force MessagePack `bin` encoding (plain `[]const u8` / string literals encode as MessagePack `str`).
+- Implements `expect*` / `as*` `Payload` accessors backed by `Payload.getInt`, `Payload.getUint`, `Payload.isInteger`, and `Payload.as*`.
 
 ### 2. Streaming RPC Layer (`src/rpc/`)
-- `codec.encodeRequest`, `encodeResponse`, and `encodeNotification` construct stack-local frame arrays borrowing method/param slices and stream directly to `*std.Io.Writer` via `msgpack.Encoder` without intermediate heap allocations.
-- `codec.decodeMessage` reads a single RPC frame from `*std.Io.Reader` via `msgpack.Decoder` using `ParseLimits`, validates frame structure (`[0, msgid, method, params]`, `[1, msgid, err, result]`, `[2, method, params]`), and transfers ownership of inner allocations while freeing only the outer frame array slice.
+- `codec.encodeRequest`, `encodeRequestTyped`, `encodeResponse`, `encodeResponseTyped`, `encodeNotification`, and `encodeNotificationTyped` stream frames directly to `*std.Io.Writer` via `Encoder.writeValueWithOptions` with zero intermediate heap allocations.
+- `codec.decodeMessage` and `codec.decodeMessageBorrowed` read RPC frames via `Decoder` / `SliceDecoder`, validate structure, detach children using `Payload.take`, and release only the outer frame container via `Payload.freeShallow`.
+- `codec.readFrameHeader`, `decodeRequestBody`, `decodeNotificationBody`, and `decodeResponseHead` allow `Client` to consume the response prefix and decode the `result` element directly from `*std.Io.Reader` into `T`.
 
 ### 3. Transport Layer (`src/transport/`)
 - Every concrete transport is heap-allocated via `allocator.create(T)` **before** binding `&self.read_buf` / `&self.write_buf` to `std.Io.Reader` / `std.Io.Writer` so internal buffer slices never dangle on moves.
@@ -77,7 +75,8 @@ znvim/
 ### 4. Client Layer (`src/client.zig`)
 - `Client.connect(allocator, io, options)` creates the configured transport and optionally loads `ApiInfo` via `nvim_get_api_info`.
 - All I/O and state mutations are guarded by `std.Io.Mutex`.
-- `call`, `callAlloc`, `callWithTimeout`, and `callOwned` encode tuple/slice arguments in a reusable `scratch_arena`, await the matching `msgid`, skip stale late responses (`resp.msgid < expected_msgid`), and surface Neovim errors via `error.NvimError` + `client.lastErrorMessage()`.
+- `call`, `callAlloc`, `callWithTimeout`, and `callOwned` (`notify`, `reply`, `replyError`) stream arguments directly onto `*std.Io.Writer` and decode response results directly from `*std.Io.Reader` (`readAsWithOptions` / `parseAsWithOptions`) without intermediate `Payload` trees; mid-frame result decode failures close the transport to prevent stream desynchronization.
+- Awaits the matching `msgid`, skips stale late responses (`resp.msgid < expected_msgid`), and surfaces Neovim errors via `error.NvimError` + `client.lastErrorMessage()`.
 - Incoming notifications and requests arriving while awaiting a response (or during `client.poll(timeout_ms)`) either invoke registered synchronous callbacks (`NotificationHandler` / `RequestHandler`) or enter bounded `std.Deque` queues (`max_queue_len`).
 
 ---

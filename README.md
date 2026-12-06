@@ -5,8 +5,8 @@ A lightweight, thread-safe Neovim MessagePack-RPC client library written in Zig 
 ## Highlights
 
 - **Zig 0.17 `std.Io` native** – transports stream directly through `std.Io.Reader` and `std.Io.Writer` with explicit `std.Io` context, `std.Io.Mutex` synchronization, `std.Io.Batch`-backed timeouts, and `std.process.spawn` child management.
-- **Comptime Zig ↔ MessagePack marshaling** – call Neovim APIs directly with Zig tuples and decode typed structs, slices, and Neovim extension handles (`Buffer`, `Window`, `Tabpage`) via `client.call`, `client.callAlloc`, and `client.callOwned`.
-- **Powered by `zig-msgpack` with thin facade** – zero-copy streaming `Encoder`/`Decoder` on `std.Io` with depth/size limits (`ParseLimits`), plus ergonomic constructors, `Bytes` binary wrapper, and `Owned(T)` arena cleanup.
+- **Comptime Zig ↔ MessagePack streaming** – call Neovim APIs directly with Zig tuples (`client.call`, `client.callAlloc`, `client.callOwned`) and stream arguments/results directly over `std.Io.Writer` / `std.Io.Reader` without intermediate `Payload` trees, supporting structs, slices, and Neovim extension handles (`Buffer`, `Window`, `Tabpage`).
+- **Powered by `zig-msgpack` (`0.0.20`) with thin facade** – direct typed `Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs`, zero-copy borrowed `SliceDecoder` / `decodeBorrowed`, allocator-free `extFromInt` / `EXT.decodeInt`, depth/size `ParseLimits`, `Bytes` binary wrapper, and arena-backed `Owned(T)` (`Parsed(T)`) cleanup.
 - **Bidirectional RPC** – handle incoming notifications and Neovim `rpcrequest` callbacks via synchronous handlers or bounded FIFO queues (`popNotification` / `popRequest`).
 - **Cross-platform transports** – POSIX Unix sockets, Windows named pipes, TCP, stdio, embedded child processes (`nvim --headless --embed`), and custom/in-memory transports.
 - **Runtime API discovery** – automatically fetches and parses `nvim_get_api_info` (`ApiInfo`, `ApiVersion`, `ApiFunction`, `ApiUiEvent`, `ApiType`).
@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Arena-owned string / struct / slice result
     const Mode = struct { mode: []const u8, blocking: bool };
-    var mode = try client.callOwned(Mode, "nvim_get_mode", .{});
+    const mode = try client.callOwned(Mode, "nvim_get_mode", .{});
     defer mode.deinit();
 
     // Neovim extension handle (ext type 0 = Buffer)
@@ -78,10 +78,10 @@ src/
 ├── root.zig                 # Public API exports
 ├── client.zig               # Thread-safe Client (call, notify, reply, poll, handlers/queues)
 ├── api.zig                  # Runtime nvim_get_api_info parser & lookup
-├── msgpack.zig              # Thin facade over zig-msgpack (ext handles, comptime marshaling)
+├── msgpack.zig              # Thin facade over zig-msgpack 0.0.20 (ext handles, Bytes hook, accessors)
 ├── rpc/
-│   ├── message.zig          # Request, Response, Notification, Message
-│   └── codec.zig            # Zero-alloc streaming RPC encoder & validated decoder
+│   ├── message.zig          # Request, Response, Notification, Message (+ deinitBorrowed)
+│   └── codec.zig            # Streaming RPC encoder/decoder & split-frame typed decode
 └── transport/
     ├── transport.zig        # Transport vtable, TimedNet/File adapters, MemoryTransport
     ├── unix.zig             # POSIX Unix domain sockets

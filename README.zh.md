@@ -5,8 +5,8 @@
 ## 核心特性
 
 - **原生 Zig 0.17 `std.Io` 架构**：传输层直接使用 `std.Io.Reader` / `std.Io.Writer` 带缓冲流式接口，通过显式 `std.Io` 实例进行网络/进程/文件 I/O，使用 `std.Io.Mutex` 保证并发安全、`std.Io.Batch` 实现读取超时、使用 `std.process.spawn` 管理子进程。
-- **编译期 Zig ↔ MessagePack 编解码**：通过 `client.call`、`client.callAlloc` 和 `client.callOwned` 直接传入 Zig 元组参数并将返回值解码为 Zig 结构体、切片或 Neovim 扩展句柄（`Buffer`、`Window`、`Tabpage`）。
-- **基于 `zig-msgpack` 的轻量外观层**：利用 `zig-msgpack` 在 `std.Io.Writer` / `std.Io.Reader` 上零拷贝流式编解码（内置 `ParseLimits` 防护），并提供 `Bytes` 二进制包装与 `Owned(T)` 一次性释放辅助。
+- **编译期 Zig ↔ MessagePack 流式编解码**：通过 `client.call`、`client.callAlloc` 和 `client.callOwned` 直接传入 Zig 元组参数并将返回值直接从 `std.Io.Reader` 流式解码为 Zig 结构体、切片或 Neovim 扩展句柄（`Buffer`、`Window`、`Tabpage`），无需中间 `Payload` 树。
+- **基于 `zig-msgpack`（`0.0.20`）的轻量外观层**：直接复用原生 `Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs`、零拷贝 `SliceDecoder` / `decodeBorrowed`、无分配 `extFromInt` / `EXT.decodeInt` 标量辅助、安全限制（`ParseLimits`）、`Bytes` 二进制包装与 `Owned(T)`（`Parsed(T)`）arena 一次性释放。
 - **双向 RPC 支持**：支持通过同步回调或有界 FIFO 队列（`popNotification` / `popRequest`）处理 Neovim 发来的 notification 与 `rpcrequest` 请求。
 - **跨平台传输层**：支持 POSIX Unix Socket、Windows 命名管道（Named Pipe）、TCP、stdio、自动拉起 `nvim --headless --embed` 子进程以及自定义/内存传输。
 - **运行时 API 元数据发现**：连接时自动解析 `nvim_get_api_info` 返回的 `ApiInfo`、`ApiVersion`、`ApiFunction`、`ApiUiEvent` 和 `ApiType`。
@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 含动态切片的结果使用 callOwned 一次性释放
     const Mode = struct { mode: []const u8, blocking: bool };
-    var mode = try client.callOwned(Mode, "nvim_get_mode", .{});
+    const mode = try client.callOwned(Mode, "nvim_get_mode", .{});
     defer mode.deinit();
 
     // Neovim 扩展句柄（ext type 0 = Buffer）
@@ -78,10 +78,10 @@ src/
 ├── root.zig                 # 公共 API 导出
 ├── client.zig               # 线程安全客户端（call、notify、reply、poll、回调与队列）
 ├── api.zig                  # 运行时 nvim_get_api_info 元数据解析与查询
-├── msgpack.zig              # zig-msgpack 薄封装（ext 句柄、comptime 类型转换）
+├── msgpack.zig              # zig-msgpack 0.0.20 薄封装（ext 句柄、Bytes 钩子与辅助访问）
 ├── rpc/
-│   ├── message.zig          # Request、Response、Notification、Message 类型
-│   └── codec.zig            # 零分配流式 RPC 编码器与校验解码器
+│   ├── message.zig          # Request、Response、Notification、Message（含 deinitBorrowed）
+│   └── codec.zig            # 流式 RPC 编码器与分段/借用解码器
 └── transport/
     ├── transport.zig        # Transport 虚表、TimedNet/File 适配器、MemoryTransport
     ├── unix.zig             # POSIX Unix 域套接字
