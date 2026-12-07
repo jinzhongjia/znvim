@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-**znvim** is a Neovim MessagePack-RPC client library written in **Zig 0.17.x** (`minimum_zig_version = "0.17.0"`). It uses Zig 0.17's `std.Io` streaming I/O model (`std.Io.Reader`, `std.Io.Writer`, `std.Io.net`, `std.Io.Mutex`, `std.Io.Batch`, `std.process.spawn`) and depends on [`zig-msgpack`](https://github.com/zigcc/zig-msgpack) (`0.0.20`) for MessagePack wire serialization.
+**znvim** is a Neovim MessagePack-RPC client library written in **Zig 0.17.x** (`minimum_zig_version = "0.17.0"`). It uses Zig 0.17's `std.Io` streaming I/O model (`std.Io.Reader`, `std.Io.Writer`, `std.Io.net`, `std.Io.futexWait`/`futexWake`, `std.Io.Batch`, `std.process.spawn`) and depends on [`zig-msgpack`](https://github.com/zigcc/zig-msgpack) (`0.0.20`) for MessagePack wire serialization.
 
 ### Key Characteristics
 - **Language**: Zig `0.17.x` only (no pre-0.17 compatibility shims)
 - **MessagePack**: `zigcc/zig-msgpack` dependency wrapped by a thin facade (`src/msgpack.zig`)
 - **Platforms**: macOS, Linux, Windows via `builtin.os.tag` comptime specialization
-- **Thread Safety**: `std.Io.Mutex`-guarded synchronous request/response, notification, and callback/queue dispatch
+- **Concurrency**: reader-role handoff (atomic CAS + futex wait) lets many threads keep requests in flight; responses are routed to waiters by `msgid` through per-request atomic slots, writes are serialized by a futex ticket lock, and short state updates use a spin lock
 - **Memory Safety**: Unmanaged containers (`std.ArrayList`, `std.Deque`), caller-owned or `Owned(T)` arena results, leak-checked with `std.testing.allocator`
 
 ---
@@ -74,10 +74,12 @@ znvim/
 
 ### 4. Client Layer (`src/client.zig`)
 - `Client.connect(allocator, io, options)` creates the configured transport and optionally loads `ApiInfo` via `nvim_get_api_info`.
-- All I/O and state mutations are guarded by `std.Io.Mutex`.
-- `call`, `callAlloc`, `callWithTimeout`, and `callOwned` (`notify`, `reply`, `replyError`) stream arguments directly onto `*std.Io.Writer` and decode response results directly from `*std.Io.Reader` (`readAsWithOptions` / `parseAsWithOptions`) without intermediate `Payload` trees; mid-frame result decode failures close the transport to prevent stream desynchronization.
-- Awaits the matching `msgid`, skips stale late responses (`resp.msgid < expected_msgid`), and surfaces Neovim errors via `error.NvimError` + `client.lastErrorMessage()`.
-- Incoming notifications and requests arriving while awaiting a response (or during `client.poll(timeout_ms)`) either invoke registered synchronous callbacks (`NotificationHandler` / `RequestHandler`) or enter bounded `std.Deque` queues (`max_queue_len`).
+- Concurrency model: a thread must own the `reader_role` (atomic CAS, futex handoff) to read from the transport; waiters sleep on `event_seq` with their own deadline. Requests are multiplexed by `msgid` into a power-of-two ring of slots (`max_inflight`), each slot's packed `u64` word holding `msgid << 32 | state` so claiming, completing, abandoning, and reclaiming are single CAS operations.
+- Writes (`notify`, `reply`, `replyError`, `respond`, request frames) are serialized by a futex ticket lock (`WriteLock`) held only for encode + flush, never across a round trip. Short state updates (handlers, queues, cached API info, last error) use `SpinLock`.
+- `call`, `callAlloc`, `callWithTimeout`, and `callOwned` stream arguments directly onto `*std.Io.Writer`; the reader captures the exact response result bytes with `RecordingReader` (a `std.Io.Reader` adapter) and the waiter decodes its typed `T` from those bytes (`readAsWithOptions` / `parseAsWithOptions`) without intermediate `Payload` trees. Mid-frame result decode failures close the transport to prevent stream desynchronization.
+- Late responses for abandoned requests are discarded and reclaim the slot; Neovim errors surface via `error.NvimError` + `client.lastErrorMessage()`.
+- Incoming notifications and requests processed by the current reader either invoke registered callbacks (`NotificationHandler` / `RequestHandler`, which run on the reader's thread and must not call blocking client read methods) or enter bounded `std.Deque` queues (`max_queue_len`).
+- A timed-out request does not poison the connection: its slot is abandoned, later responses are discarded, and other waiters keep being served.
 
 ---
 
@@ -86,7 +88,7 @@ znvim/
 - Write `///` doc comments on all public declarations.
 - Keep unit and integration tests completely silent (no `std.debug.print`).
 - Always use `std.testing.allocator` and `std.testing.io` in tests; skip live `nvim` integration tests via `return error.SkipZigTest` when `nvim` is not on `PATH`.
-- Use Zig 0.17 idioms: `std.ArrayList(T) = .empty`, `std.Deque(T) = .empty`, `std.Io.Mutex`, `@backingInt`/`@fromBackingInt`, `std.process.Init` in executables.
+- Use Zig 0.17 idioms: `std.ArrayList(T) = .empty`, `std.Deque(T) = .empty`, `std.atomic.Value`, `std.Io.futexWait`/`futexWake`, `@backingInt`/`@fromBackingInt`, `std.process.Init` in executables.
 
 ---
 

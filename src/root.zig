@@ -1,7 +1,7 @@
 //! znvim - High-performance Neovim MessagePack-RPC client for Zig 0.17+.
 //!
 //! Built directly on `std.Io` streaming interfaces (`std.Io.Reader`,
-//! `std.Io.Writer`, `std.Io.net`, `std.Io.Mutex`, `std.process.Child`) and
+//! `std.Io.Writer`, `std.Io.net`, futex-based synchronization, `std.process.Child`) and
 //! `zig-msgpack`, with comptime Zig <-> MessagePack marshaling and support for
 //! Neovim extension handles (`Buffer`, `Window`, `Tabpage`).
 

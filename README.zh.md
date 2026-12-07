@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **原生 Zig 0.17 `std.Io` 架构**：传输层直接使用 `std.Io.Reader` / `std.Io.Writer` 带缓冲流式接口，通过显式 `std.Io` 实例进行网络/进程/文件 I/O，使用 `std.Io.Mutex` 保证并发安全、`std.Io.Batch` 实现读取超时、使用 `std.process.spawn` 管理子进程。
+- **原生 Zig 0.17 `std.Io` 架构**：传输层直接使用 `std.Io.Reader` / `std.Io.Writer` 带缓冲流式接口，通过显式 `std.Io` 实例进行网络/进程/文件 I/O，使用基于 futex 的读端交接与 `msgid` 路由支持多线程并发调用、`std.Io.Batch` 实现读取超时、使用 `std.process.spawn` 管理子进程。
 - **编译期 Zig ↔ MessagePack 流式编解码**：通过 `client.call`、`client.callAlloc` 和 `client.callOwned` 直接传入 Zig 元组参数并将返回值直接从 `std.Io.Reader` 流式解码为 Zig 结构体、切片或 Neovim 扩展句柄（`Buffer`、`Window`、`Tabpage`），无需中间 `Payload` 树。
 - **基于 `zig-msgpack`（`0.0.20`）的轻量外观层**：直接复用原生 `Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs`、零拷贝 `SliceDecoder` / `decodeBorrowed`、无分配 `extFromInt` / `EXT.decodeInt` 标量辅助、安全限制（`ParseLimits`）、`Bytes` 二进制包装与 `Owned(T)`（`Parsed(T)`）arena 一次性释放。
 - **双向 RPC 支持**：支持通过同步回调或有界 FIFO 队列（`popNotification` / `popRequest`）处理 Neovim 发来的 notification 与 `rpcrequest` 请求。
