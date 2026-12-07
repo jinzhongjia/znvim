@@ -4,7 +4,7 @@ A lightweight, thread-safe Neovim MessagePack-RPC client library written in Zig 
 
 ## Highlights
 
-- **Zig 0.17 `std.Io` native** – transports stream directly through `std.Io.Reader` and `std.Io.Writer` with explicit `std.Io` context, `std.Io.Mutex` synchronization, `std.Io.Batch`-backed timeouts, and `std.process.spawn` child management.
+- **Zig 0.17 `std.Io` native** – transports stream directly through `std.Io.Reader` and `std.Io.Writer` with explicit `std.Io` context, futex-based reader handoff and `msgid` routing for concurrent callers, `std.Io.Batch`-backed timeouts, and `std.process.spawn` child management.
 - **Comptime Zig ↔ MessagePack streaming** – call Neovim APIs directly with Zig tuples (`client.call`, `client.callAlloc`, `client.callOwned`) and stream arguments/results directly over `std.Io.Writer` / `std.Io.Reader` without intermediate `Payload` trees, supporting structs, slices, and Neovim extension handles (`Buffer`, `Window`, `Tabpage`).
 - **Powered by `zig-msgpack` (`0.0.20`) with thin facade** – direct typed `Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs`, zero-copy borrowed `SliceDecoder` / `decodeBorrowed`, allocator-free `extFromInt` / `EXT.decodeInt`, depth/size `ParseLimits`, `Bytes` binary wrapper, and arena-backed `Owned(T)` (`Parsed(T)`) cleanup.
 - **Bidirectional RPC** – handle incoming notifications and Neovim `rpcrequest` callbacks via synchronous handlers or bounded FIFO queues (`popNotification` / `popRequest`).

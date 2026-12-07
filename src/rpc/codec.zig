@@ -193,6 +193,130 @@ pub fn encodeNotificationTyped(
     @compileError("RPC args must be a tuple (.{...}), void, or []const msgpack.Payload, found " ++ @typeName(ArgsT));
 }
 
+/// Consumes exactly one MessagePack value from `reader` without allocating,
+/// validating it against `limits` (nesting depth, container sizes, and payload
+/// lengths). Used to advance past a value that will be decoded elsewhere.
+pub fn skipValue(reader: *std.Io.Reader, limits: msgpack.ParseLimits) DecodeRpcError!void {
+    return skipValueDepth(reader, limits, 0);
+}
+
+fn skipValueDepth(
+    reader: *std.Io.Reader,
+    limits: msgpack.ParseLimits,
+    depth: usize,
+) DecodeRpcError!void {
+    if (depth >= limits.max_depth) return error.MaxDepthExceeded;
+
+    var marker_buf: [1]u8 = undefined;
+    try reader.readSliceAll(&marker_buf);
+    const marker = marker_buf[0];
+    switch (marker) {
+        // positive/negative fixint, nil, false, true
+        0x00...0x7f, 0xe0...0xff, 0xc0, 0xc2, 0xc3 => {},
+        0xcc, 0xd0 => try skipBytes(reader, 1),
+        0xcd, 0xd1 => try skipBytes(reader, 2),
+        0xca, 0xce, 0xd2 => try skipBytes(reader, 4),
+        0xcb, 0xcf, 0xd3 => try skipBytes(reader, 8),
+        // fixstr
+        0xa0...0xbf => {
+            const len = marker & 0x1f;
+            if (len > limits.max_string_length) return error.StringTooLong;
+            try skipBytes(reader, len);
+        },
+        // fixarray / fixmap
+        0x90...0x9f => {
+            const len = marker & 0x0f;
+            if (len > limits.max_array_length) return error.ArrayTooLarge;
+            try skipElements(reader, limits, depth, len, 1);
+        },
+        0x80...0x8f => {
+            const len = marker & 0x0f;
+            if (len > limits.max_map_size) return error.MapTooLarge;
+            try skipElements(reader, limits, depth, len, 2);
+        },
+        // str8/16/32
+        0xd9, 0xda, 0xdb => {
+            const len = try readLength(reader, marker);
+            if (len > limits.max_string_length) return error.StringTooLong;
+            try skipBytes(reader, len);
+        },
+        // bin8/16/32
+        0xc4, 0xc5, 0xc6 => {
+            const len = try readLength(reader, marker);
+            if (len > limits.max_bin_length) return error.BinDataTooLarge;
+            try skipBytes(reader, len);
+        },
+        // ext8/16/32 (length prefix, one type byte, then data)
+        0xc7, 0xc8, 0xc9 => {
+            const len = try readLength(reader, marker);
+            if (len > limits.max_ext_length) return error.ExtDataTooLarge;
+            try skipBytes(reader, len + 1);
+        },
+        // fixext1/2/4/8/16 (one type byte, then data)
+        0xd4 => try skipBytes(reader, 2),
+        0xd5 => try skipBytes(reader, 3),
+        0xd6 => try skipBytes(reader, 5),
+        0xd7 => try skipBytes(reader, 9),
+        0xd8 => try skipBytes(reader, 17),
+        // array16/32, map16/32
+        0xdc, 0xdd, 0xde, 0xdf => {
+            const len = try readLength(reader, marker);
+            switch (marker) {
+                0xdc, 0xdd => {
+                    if (len > limits.max_array_length) return error.ArrayTooLarge;
+                    try skipElements(reader, limits, depth, len, 1);
+                },
+                else => {
+                    if (len > limits.max_map_size) return error.MapTooLarge;
+                    try skipElements(reader, limits, depth, len, 2);
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+fn skipElements(
+    reader: *std.Io.Reader,
+    limits: msgpack.ParseLimits,
+    depth: usize,
+    count: usize,
+    stride: usize,
+) DecodeRpcError!void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var j: usize = 0;
+        while (j < stride) : (j += 1) {
+            try skipValueDepth(reader, limits, depth + 1);
+        }
+    }
+}
+
+fn readLength(reader: *std.Io.Reader, marker: u8) DecodeRpcError!usize {
+    return switch (marker) {
+        0xd9, 0xc4, 0xc7 => try readBigEndian(reader, u8),
+        0xda, 0xc5, 0xc8, 0xdc, 0xde => try readBigEndian(reader, u16),
+        0xdb, 0xc6, 0xc9, 0xdd, 0xdf => try readBigEndian(reader, u32),
+        else => unreachable,
+    };
+}
+
+fn readBigEndian(reader: *std.Io.Reader, comptime T: type) DecodeRpcError!usize {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    try reader.readSliceAll(&buf);
+    return std.mem.readInt(T, &buf, .big);
+}
+
+fn skipBytes(reader: *std.Io.Reader, len: usize) DecodeRpcError!void {
+    var remaining = len;
+    var scratch: [256]u8 = undefined;
+    while (remaining > 0) {
+        const chunk = @min(remaining, scratch.len);
+        try reader.readSliceAll(scratch[0..chunk]);
+        remaining -= chunk;
+    }
+}
+
 fn mapEncodeError(err: anyerror) EncodeRpcError {
     return switch (err) {
         error.WriteFailed => error.WriteFailed,
@@ -476,6 +600,60 @@ test "streaming split-frame header and direct typed response decoding" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("n", parsed.value.mode);
     try std.testing.expectEqual(false, parsed.value.blocking);
+}
+
+test "skipValue consumes exactly one value and enforces limits" {
+    const allocator = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    try encodeResponseTyped(&out.writer, 1, null, .{
+        @as(i64, -5),
+        "text",
+        [_]u8{ 1, 2, 3 },
+        msgpack.Buffer.init(4),
+        @as(f64, 1.5),
+    });
+    try encodeResponseTyped(&out.writer, 2, "boom", null);
+
+    var reader: std.Io.Reader = .fixed(out.written());
+    const h1 = try readFrameHeader(&reader, default_limits);
+    const head1 = try decodeResponseHead(allocator, &reader, innerLimits(default_limits), h1.array_len);
+    defer head1.err.free(allocator);
+    try skipValue(&reader, innerLimits(default_limits));
+
+    // The following frame must still be readable after skipping the first result.
+    const h2 = try readFrameHeader(&reader, default_limits);
+    const head2 = try decodeResponseHead(allocator, &reader, innerLimits(default_limits), h2.array_len);
+    defer head2.err.free(allocator);
+    try std.testing.expectEqual(@as(u32, 2), head2.msgid);
+    const result_decoder: msgpack.Decoder = .{ .reader = &reader, .limits = innerLimits(default_limits) };
+    try std.testing.expect(try result_decoder.read(allocator) == .nil);
+
+    // Depth limit.
+    var nested: std.Io.Writer.Allocating = .init(allocator);
+    defer nested.deinit();
+    try (msgpack.Encoder{ .writer = &nested.writer }).writeValueWithOptions(
+        .{ .{ .{1}, .{2} }, "s" },
+        msgpack.rpc_value_options,
+    );
+    var depth_reader: std.Io.Reader = .fixed(nested.written());
+    try std.testing.expectError(error.MaxDepthExceeded, skipValue(&depth_reader, .{ .max_depth = 2 }));
+
+    // String length limit.
+    const long_str = [_]u8{ 0xd9, 5, 'a', 'b', 'c', 'd', 'e' };
+    var str_reader: std.Io.Reader = .fixed(&long_str);
+    try std.testing.expectError(error.StringTooLong, skipValue(&str_reader, .{ .max_string_length = 4 }));
+
+    // Array length limit (array16 claiming 4096 elements).
+    const huge_array = [_]u8{ 0xdc, 0x10, 0x00 };
+    var arr_reader: std.Io.Reader = .fixed(&huge_array);
+    try std.testing.expectError(error.ArrayTooLarge, skipValue(&arr_reader, .{ .max_array_length = 16 }));
+
+    // Truncated value.
+    const truncated = [_]u8{ 0x92, 0x01 };
+    var trunc_reader: std.Io.Reader = .fixed(&truncated);
+    try std.testing.expectError(error.EndOfStream, skipValue(&trunc_reader, default_limits));
 }
 
 test "truncated and malformed RPC frames fail cleanly without leaking" {
