@@ -1,6 +1,7 @@
 //! Cross-platform TCP stream transport backed by `std.Io.net`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const transport_mod = @import("transport.zig");
 
 const Transport = transport_mod.Transport;
@@ -53,11 +54,31 @@ pub const TcpSocket = struct {
         io: std.Io,
         stream: std.Io.net.Stream,
     ) std.mem.Allocator.Error!*TcpSocket {
+        setNoDelay(stream);
         const self = try allocator.create(TcpSocket);
         self.* = .{ .stream = stream };
         self.net_reader = TimedNetReader.init(self.stream, io, &self.read_buf);
         self.net_writer = NetWriter.init(self.stream, io, &self.write_buf);
         return self;
+    }
+
+    /// Disables Nagle's algorithm. RPC is request/response ping-pong: without
+    /// `TCP_NODELAY` a small request can sit in the kernel until the peer's
+    /// delayed ACK fires, adding tens of milliseconds to every call.
+    fn setNoDelay(stream: std.Io.net.Stream) void {
+        if (comptime builtin.os.tag == .windows) {
+            // Windows `std.Io.net` sockets are AFD handles rather than Winsock
+            // sockets, so `setsockopt` does not apply.
+            return;
+        } else {
+            const one: c_int = 1;
+            std.posix.setsockopt(
+                stream.socket.handle,
+                std.posix.IPPROTO.TCP,
+                std.posix.TCP.NODELAY,
+                std.mem.asBytes(&one),
+            ) catch {};
+        }
     }
 
     /// Returns a polymorphic `Transport` view of this `TcpSocket`.
